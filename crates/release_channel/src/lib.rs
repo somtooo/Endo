@@ -9,7 +9,7 @@ use semver::Version;
 
 const ZED_DOCS_URL: &str = "https://zed.dev/docs";
 
-/// stable | dev | nightly | preview
+/// stable | dev | nightly | preview | endo
 pub static RELEASE_CHANNEL_NAME: LazyLock<String> = LazyLock::new(|| {
     if cfg!(debug_assertions) {
         env::var("ZED_RELEASE_CHANNEL").unwrap_or_else(|_| compile_time_release_channel_name())
@@ -48,6 +48,7 @@ pub fn app_identifier() -> &'static str {
         ReleaseChannel::Nightly => "Zed-Editor-Nightly",
         ReleaseChannel::Preview => "Zed-Editor-Preview",
         ReleaseChannel::Stable => "Zed-Editor-Stable",
+        ReleaseChannel::Endo => "Zed-Editor-Endo",
     }
 }
 
@@ -151,6 +152,11 @@ pub enum ReleaseChannel {
 
     /// The Stable release channel.
     Stable,
+
+    /// The fork's own release channel, updated from the fork's GitHub
+    /// releases. It has its own name, app ID and icon so that it can be
+    /// installed next to Zed and Zed Preview.
+    Endo,
 }
 
 struct GlobalReleaseChannel(ReleaseChannel);
@@ -179,11 +185,12 @@ pub fn docs_url(slug: &str, cx: &App) -> String {
 
 impl ReleaseChannel {
     /// All release channels.
-    pub const ALL: [ReleaseChannel; 4] = [
+    pub const ALL: [ReleaseChannel; 5] = [
         ReleaseChannel::Dev,
         ReleaseChannel::Nightly,
         ReleaseChannel::Preview,
         ReleaseChannel::Stable,
+        ReleaseChannel::Endo,
     ];
 
     /// Returns the global [`ReleaseChannel`].
@@ -209,7 +216,13 @@ impl ReleaseChannel {
             ReleaseChannel::Nightly => "Zed Nightly",
             ReleaseChannel::Preview => "Zed Preview",
             ReleaseChannel::Stable => "Zed",
+            ReleaseChannel::Endo => "Endo",
         }
+    }
+
+    /// Returns the installed command-line launcher name.
+    pub fn cli_name(&self) -> &'static str {
+        if *self == Self::Endo { "endo" } else { "zed" }
     }
 
     /// Returns the programmatic name for this [`ReleaseChannel`].
@@ -219,6 +232,7 @@ impl ReleaseChannel {
             ReleaseChannel::Nightly => "nightly",
             ReleaseChannel::Preview => "preview",
             ReleaseChannel::Stable => "stable",
+            ReleaseChannel::Endo => "endo",
         }
     }
 
@@ -231,6 +245,8 @@ impl ReleaseChannel {
                 ReleaseChannel::Nightly => "ZedIndustries.Zed.Nightly",
                 ReleaseChannel::Preview => "ZedIndustries.Zed.Preview",
                 ReleaseChannel::Stable => "ZedIndustries.Zed",
+                // Endo has no Windows installer, so there are no shortcuts to match.
+                ReleaseChannel::Endo => "dev.zed.Endo",
             }
         } else {
             // Used as the Wayland application ID and X11 WM_CLASS.
@@ -240,6 +256,7 @@ impl ReleaseChannel {
                 ReleaseChannel::Nightly => "dev.zed.Zed-Nightly",
                 ReleaseChannel::Preview => "dev.zed.Zed-Preview",
                 ReleaseChannel::Stable => "dev.zed.Zed",
+                ReleaseChannel::Endo => "dev.zed.Endo",
             }
         }
     }
@@ -250,7 +267,7 @@ impl ReleaseChannel {
             Self::Dev => None,
             Self::Nightly => Some("nightly=1"),
             Self::Preview => Some("preview=1"),
-            Self::Stable => None,
+            Self::Stable | Self::Endo => None,
         }
     }
 
@@ -260,7 +277,7 @@ impl ReleaseChannel {
         let channel_path_segment = match self {
             Self::Dev | Self::Nightly => Some("nightly"),
             Self::Preview => Some("preview"),
-            Self::Stable => None,
+            Self::Stable | Self::Endo => None,
         };
 
         match channel_path_segment {
@@ -285,6 +302,7 @@ impl FromStr for ReleaseChannel {
             "nightly" => ReleaseChannel::Nightly,
             "preview" => ReleaseChannel::Preview,
             "stable" => ReleaseChannel::Stable,
+            "endo" => ReleaseChannel::Endo,
             _ => return Err(InvalidReleaseChannel),
         })
     }
@@ -293,6 +311,12 @@ impl FromStr for ReleaseChannel {
 #[cfg(test)]
 mod tests {
     use super::ReleaseChannel;
+
+    #[cfg(not(__do_not_set_zed_release_channel))]
+    #[test]
+    fn test_source_build_defaults_to_endo() {
+        assert_eq!(super::compile_time_release_channel_name(), "endo");
+    }
 
     #[test]
     fn test_docs_url_for_release_channel() {
@@ -312,5 +336,21 @@ mod tests {
             ReleaseChannel::Stable.docs_url("settings"),
             "https://zed.dev/docs/settings"
         );
+    }
+
+    #[test]
+    fn test_endo_is_distinct_from_zed_channels() {
+        use std::str::FromStr;
+
+        assert_eq!(ReleaseChannel::from_str("endo"), Ok(ReleaseChannel::Endo));
+        assert_eq!(ReleaseChannel::Endo.cli_name(), "endo");
+        assert!(ReleaseChannel::Endo.poll_for_updates());
+        for channel in ReleaseChannel::ALL {
+            assert_eq!(ReleaseChannel::from_str(channel.dev_name()), Ok(channel));
+            if channel != ReleaseChannel::Endo {
+                assert_ne!(channel.app_id(), ReleaseChannel::Endo.app_id());
+                assert_ne!(channel.display_name(), ReleaseChannel::Endo.display_name());
+            }
+        }
     }
 }
