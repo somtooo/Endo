@@ -818,6 +818,8 @@ pub struct ThreadView {
     pub title_editor: Entity<Editor>,
     title_editor_sync_version: Option<(gpui::EntityId, clock::Global)>,
     title_edited: bool,
+    /// The title when the title editor gained focus, restored by Escape.
+    title_before_edit: Option<SharedString>,
     pub config_options_view: Option<Entity<ConfigOptionsView>>,
     pub mode_selector: Option<Entity<ModeSelector>>,
     pub model_selector: Option<Entity<ModelSelectorPopover>>,
@@ -1407,6 +1409,7 @@ impl ThreadView {
             title_editor,
             title_editor_sync_version,
             title_edited: false,
+            title_before_edit: None,
             config_options_view,
             mode_selector,
             model_selector,
@@ -3514,7 +3517,11 @@ impl ThreadView {
                     });
                 }
             }
+            EditorEvent::Focused => {
+                self.title_before_edit = Some(title_editor.read(cx).text(cx).into());
+            }
             EditorEvent::Blurred => {
+                self.title_before_edit = None;
                 let store = ThreadMetadataStore::try_global(cx)
                     .filter(|store| store.read(cx).entry(self.root_thread_id).is_some());
                 if std::mem::take(&mut self.title_edited) {
@@ -3540,6 +3547,22 @@ impl ThreadView {
             }
             _ => {}
         }
+    }
+
+    /// Undoes edits made since the title editor gained focus. Each keystroke
+    /// already renamed the thread locally, so this renames it back and keeps
+    /// the edit from being sent to the agent when the editor blurs.
+    pub fn revert_title_edit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(title) = self.title_before_edit.take() else {
+            return;
+        };
+        self.title_edited = false;
+        if let Some(store) = ThreadMetadataStore::try_global(cx) {
+            store.update(cx, |store, cx| {
+                store.cancel_title_edit(self.root_thread_id, &self.title_editor, cx);
+            });
+        }
+        self.sync_title_editor(title, window, cx);
     }
 
     pub fn sync_renamed_title(&self, title: SharedString, window: &mut Window, cx: &mut App) {

@@ -819,6 +819,21 @@ impl ThreadMetadataStore {
             .filter(|current| current.as_ref() == title)
     }
 
+    /// Ends an edit without committing it, restoring the title it started from.
+    pub fn cancel_title_edit(
+        &mut self,
+        thread_id: ThreadId,
+        editor: &Entity<editor::Editor>,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.is_editing_title(thread_id, editor) {
+            return;
+        }
+        if let Some(edit) = self.title_edits.remove(&thread_id) {
+            self.replace_title_override(thread_id, edit.previous_override, cx);
+        }
+    }
+
     pub fn set_title_override(
         &mut self,
         thread_id: ThreadId,
