@@ -41,6 +41,7 @@ use markdown::{
 use parking_lot::{Mutex, RwLock};
 use project::{AgentId, AgentServerStore, Project, ProjectEntryId, ProjectPath};
 
+use crate::agent_ui_hooks::find_agent_ui_hooks;
 use crate::conversation_view::elicitation::{
     ElicitationCard, ElicitationCardHandlers, ElicitationFormState, should_render_elicitation,
 };
@@ -93,16 +94,20 @@ use crate::thread_metadata_store::{ThreadId, ThreadMetadataStore};
 use crate::{
     Agent, AgentDiffPane, AgentInitialContent, AgentPanel, AgentPanelEvent, AllowAlways, AllowOnce,
     AuthorizeToolCall, ClearMessageQueue, CycleFavoriteModels, CycleModeSelector,
-    CycleThinkingEffort, EditFirstQueuedMessage, ExpandMessageEditor, Follow, KeepAll, NewThread,
-    OpenAddContextMenu, OpenAgentDiff, RejectAll, RejectOnce, RemoveFirstQueuedMessage,
-    ResetThreadToDefaults, SaveThreadAsDefaults, ScrollOutputLineDown, ScrollOutputLineUp,
-    ScrollOutputPageDown, ScrollOutputPageUp, ScrollOutputToBottom, ScrollOutputToNextMessage,
-    ScrollOutputToPreviousMessage, ScrollOutputToTop, SendImmediately, SendNextQueuedMessage,
-    ToggleFastMode, ToggleProfileSelector, ToggleSteerFirstQueuedMessage, ToggleThinkingEffortMenu,
+    CycleThinkingEffort, EditFirstQueuedMessage, ExpandMessageEditor, Follow, KeepAll,
+    MoveRunningWorkToBackground, NewThread, OpenAddContextMenu, OpenAgentDiff, RejectAll,
+    RejectOnce, RemoveFirstQueuedMessage, ResetThreadToDefaults, SaveThreadAsDefaults,
+    ScrollOutputLineDown, ScrollOutputLineUp, ScrollOutputPageDown, ScrollOutputPageUp,
+    ScrollOutputToBottom, ScrollOutputToNextMessage, ScrollOutputToPreviousMessage,
+    ScrollOutputToTop, SendImmediately, SendNextQueuedMessage, ToggleFastMode,
+    ToggleProfileSelector, ToggleSteerFirstQueuedMessage, ToggleThinkingEffortMenu,
     ToggleThinkingMode, UndoLastReject,
 };
 
 const STOPWATCH_THRESHOLD: Duration = Duration::from_secs(30);
+/// Like OpenCode's own clients, which offer to background work only once it
+/// has run long enough to look slow.
+const BACKGROUND_HINT_DELAY: Duration = Duration::from_secs(3);
 const TOKEN_THRESHOLD: u64 = 250;
 
 pub(crate) const DRAFT_PROMPT_PERSIST_DEBOUNCE: Duration = Duration::from_millis(250);
@@ -1691,6 +1696,10 @@ impl ConversationView {
             .clone()
             .downcast::<agent::NativeAgentConnection>()
             .map(|native_connection| native_available_skills(&native_connection, &session_id, cx))
+            .or_else(|| {
+                let hooks = find_agent_ui_hooks(&connection.agent_id(), cx)?;
+                hooks.skills(&connection, &session_id, cx)
+            })
             .unwrap_or_default();
         let session_capabilities = Arc::new(RwLock::new(SessionCapabilities::new(
             connection.description_format(),
@@ -1820,9 +1829,14 @@ impl ConversationView {
             connection.clone().downcast();
         let profile_selector = profile_selector
             .and_then(|native_connection| native_connection.thread(&session_id, cx))
-            .map(|native_thread| {
+            .map(|native_thread| Arc::new(native_thread) as Arc<dyn ProfileProvider>)
+            .or_else(|| {
+                let hooks = find_agent_ui_hooks(&connection.agent_id(), cx)?;
+                hooks.profiles(&connection, &session_id, cx)
+            })
+            .map(|provider| {
                 cx.new(|cx| {
-                    ProfileSelector::new(Arc::new(native_thread), self.focus_handle(cx), cx)
+                    ProfileSelector::new(provider, self.focus_handle(cx), cx)
                 })
             });
 
@@ -2441,6 +2455,11 @@ impl ConversationView {
                         .downcast::<agent::NativeAgentConnection>()
                         .map(|native_connection| {
                             native_available_skills(&native_connection, &session_id, cx)
+                        })
+                        .or_else(|| {
+                            let connection = thread.read(cx).connection();
+                            let hooks = find_agent_ui_hooks(&connection.agent_id(), cx)?;
+                            hooks.skills(connection, &session_id, cx)
                         })
                         .unwrap_or_default();
 
@@ -4448,7 +4467,7 @@ pub(crate) mod tests {
     use serde_json::json;
     use settings::SettingsStore;
     use std::any::Any;
-    use std::cell::RefCell;
+    use std::cell::{Cell, RefCell};
     use std::path::{Path, PathBuf};
     use std::rc::Rc;
     use std::sync::Arc;
@@ -5971,7 +5990,7 @@ pub(crate) mod tests {
         assert!(!native_thread.read_with(cx, |thread, _| thread.end_turn_at_next_boundary()));
         active_thread(&conversation_view, cx).update(cx, |thread, cx| {
             thread.message_queue.toggle_steer(id);
-            thread.sync_queue_flag_to_native_thread(cx);
+            thread.sync_queue_steering(cx);
         });
         active_thread(&conversation_view, cx).read_with(cx, |thread, _cx| {
             assert!(
@@ -5988,7 +6007,7 @@ pub(crate) mod tests {
                 "_future",
                 Default::default(),
             ))];
-            view.sync_queue_flag_to_native_thread(cx);
+            view.sync_queue_steering(cx);
             assert!(view.message_queue.front_wants_steer());
         });
         assert!(!native_thread.read_with(cx, |thread, _| thread.end_turn_at_next_boundary()));
@@ -17695,7 +17714,7 @@ pub(crate) mod tests {
 
         let (conversation_view, cx) =
             setup_conversation_view(StubAgentServer::new(connection.clone()), cx).await;
-        add_to_workspace(conversation_view.clone(), cx);
+        add_to_workspace_with_size(conversation_view.clone(), true, cx);
 
         let message_editor = message_editor(&conversation_view, cx);
         message_editor.update_in(cx, |editor, window, cx| {
@@ -17741,6 +17760,94 @@ pub(crate) mod tests {
             },
             cx,
         )
+    }
+
+    #[gpui::test]
+    async fn test_ctrl_b_moves_running_work_only_while_the_agent_has_some(cx: &mut TestAppContext) {
+        use crate::agent_ui_hooks::{AgentBackgroundWork, AgentUiHooks, register_agent_ui_hooks};
+
+        #[derive(Default)]
+        struct TestHooks {
+            movable: RefCell<Option<SharedString>>,
+            started_at: Cell<Option<std::time::SystemTime>>,
+            moves: Rc<Cell<usize>>,
+        }
+
+        impl AgentUiHooks for TestHooks {
+            fn background_work(
+                &self,
+                _connection: &Rc<dyn AgentConnection>,
+                _session_id: &acp_v2::SessionId,
+                _cx: &App,
+            ) -> Option<AgentBackgroundWork> {
+                let moves = self.moves.clone();
+                Some(AgentBackgroundWork {
+                    key: self.movable.borrow().clone()?,
+                    started_at: self.started_at.get(),
+                    move_to_background: Box::pin(async move {
+                        moves.set(moves.get() + 1);
+                        Ok(())
+                    }),
+                })
+            }
+        }
+
+        init_test(cx);
+        let (setup, cx) = setup_generating_thread(cx).await;
+        let background_work = Rc::new(TestHooks::default());
+        cx.update(|_, cx| {
+            let mut bindings = settings::KeymapFile::load_asset_allow_partial_failure(
+                "keymaps/default-linux.json",
+                cx,
+            )
+            .unwrap();
+            for binding in &mut bindings {
+                binding.set_meta(settings::KeybindSource::Default.meta());
+            }
+            cx.bind_keys(bindings);
+            let agent_id = setup.thread.read(cx).connection().agent_id();
+            register_agent_ui_hooks(agent_id, background_work.clone(), cx);
+        });
+        let editor_focus_handle = setup
+            .message_editor
+            .read_with(cx, |editor, cx| editor.focus_handle(cx));
+        let press_ctrl_b = |cx: &mut VisualTestContext| {
+            cx.update(|window, cx| window.focus(&editor_focus_handle, cx));
+            cx.simulate_keystrokes("ctrl-b");
+            cx.run_until_parked();
+        };
+        let thread_changed = |cx: &mut VisualTestContext| {
+            setup
+                .thread
+                .update(cx, |_, cx| cx.emit(AcpThreadEvent::StatusChanged));
+            cx.run_until_parked();
+        };
+
+        // Nothing to move, so Ctrl-B is left to toggle the dock.
+        press_ctrl_b(cx);
+        assert_eq!(background_work.moves.get(), 0);
+
+        *background_work.movable.borrow_mut() = Some("shell".into());
+        thread_changed(cx);
+        press_ctrl_b(cx);
+        assert_eq!(background_work.moves.get(), 1);
+        cx.executor().advance_clock(Duration::from_secs(2));
+        thread_changed(cx);
+        assert!(cx.debug_bounds("background-work-hint").is_none());
+        cx.executor().advance_clock(Duration::from_secs(1));
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("background-work-hint").is_some());
+
+        *background_work.movable.borrow_mut() = None;
+        thread_changed(cx);
+        assert!(cx.debug_bounds("background-work-hint").is_none());
+        press_ctrl_b(cx);
+        assert_eq!(background_work.moves.get(), 1);
+
+        *background_work.movable.borrow_mut() = Some("restored".into());
+        background_work.started_at.set(Some(std::time::UNIX_EPOCH));
+        thread_changed(cx);
+        assert!(cx.debug_bounds("background-work-hint").is_some());
     }
 
     #[gpui::test]

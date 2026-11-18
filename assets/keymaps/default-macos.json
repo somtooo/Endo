@@ -347,6 +347,18 @@
     },
   },
   {
+    "context": "AcpThread && movable_work",
+    "bindings": {
+      "ctrl-b": "agent::MoveRunningWorkToBackground",
+    },
+  },
+  {
+    "context": "AcpThread && movable_work > Editor",
+    "bindings": {
+      "ctrl-b": "agent::MoveRunningWorkToBackground",
+    },
+  },
+  {
     "context": "AcpThreadSearchBar",
     "use_key_equivalents": true,
     "bindings": {
