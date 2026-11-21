@@ -23,6 +23,9 @@ pub enum Color {
     ///
     /// For less emphasis, consider using [`Color::Muted`] or [`Color::Hidden`].
     Default,
+    /// Text that should stand out from the default text around it, such as
+    /// a title. It is the default text color, except while panes float.
+    Emphasized,
     /// A text color used for accents, such as links or highlights.
     Accent,
     /// A color used to indicate a conflict, such as a version control merge conflict, or a conflict between a file in the editor and the file system.
@@ -90,6 +93,7 @@ impl Color {
     pub fn color(&self, cx: &App) -> Hsla {
         match self {
             Color::Default => cx.theme().colors().text,
+            Color::Emphasized => floating_panes_style::emphasized_text_color(cx),
             Color::Muted => cx.theme().colors().text_muted,
             Color::Created => cx.theme().status().created,
             Color::Modified => cx.theme().status().modified,

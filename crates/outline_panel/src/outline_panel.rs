@@ -3029,7 +3029,9 @@ impl OutlinePanel {
             PanelEntry::Fs(FsEntry::File(file)) => file.is_deleted,
             _ => false,
         };
-        div()
+        let floating = floating_panes_style::is_enabled(cx);
+        let frame_id = item_id.clone();
+        let row = div()
             .text_ui(cx)
             .id(item_id.clone())
             .on_click({
@@ -3056,6 +3058,9 @@ impl OutlinePanel {
                     .indent_level(depth)
                     .indent_step_size(px(settings.indent_size))
                     .toggle_state(is_active)
+                    // While panes float, the rounded row around the item
+                    // shows its selection and hover.
+                    .when(floating, |this| this.selectable(false))
                     .child(
                         h_flex()
                             .child(h_flex().min_w(px(16.)).justify_center().child(icon_element))
@@ -3081,21 +3086,33 @@ impl OutlinePanel {
                         },
                     )),
             )
-            .border_1()
-            .border_r_2()
-            .rounded_none()
-            .hover(|style| {
-                if is_active {
-                    style
-                } else {
-                    let hover_color = cx.theme().colors().ghost_element_hover;
-                    style.bg(hover_color).border_color(hover_color)
-                }
-            })
-            .when(
-                is_active && self.focus_handle.contains_focused(window, cx),
-                |div| div.border_color(cx.theme().colors().panel_focused_border),
-            )
+            .when(!floating, |this| {
+                this.border_1()
+                    .border_r_2()
+                    .rounded_none()
+                    .hover(|style| {
+                        if is_active {
+                            style
+                        } else {
+                            let hover_color = cx.theme().colors().ghost_element_hover;
+                            style.bg(hover_color).border_color(hover_color)
+                        }
+                    })
+                    .when(
+                        is_active && self.focus_handle.contains_focused(window, cx),
+                        |div| div.border_color(cx.theme().colors().panel_focused_border),
+                    )
+            });
+        if floating {
+            let state = floating_panes_style::RowState {
+                selected: is_active,
+                focused: is_active && self.focus_handle.contains_focused(window, cx),
+                inert: false,
+            };
+            floating_panes_style::wrap_floating_row(row, state, cx).id(frame_id)
+        } else {
+            row
+        }
     }
 
     fn entry_name(&self, worktree_id: &WorktreeId, entry: &FsEntryPath, cx: &App) -> String {

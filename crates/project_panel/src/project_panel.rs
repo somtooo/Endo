@@ -6261,7 +6261,9 @@ impl ProjectPanel {
                     .into_owned()
             });
 
-        div()
+        let floating = floating_panes_style::is_enabled(cx);
+        let frame_id = id.clone();
+        let row = div()
             .id(id.clone())
             .relative()
             .group(GROUP_NAME)
@@ -6282,12 +6284,14 @@ impl ProjectPanel {
                 },
             )
             .cursor_pointer()
-            .rounded_none()
+            .when(!floating, |this| {
+                this.rounded_none().border_1().border_r_2()
+            })
             .bg(bg_color)
-            .border_1()
-            .border_r_2()
             .border_color(border_color)
-            .hover(|style| style.bg(bg_hover_color).border_color(border_hover_color))
+            .when(!floating, |this| {
+                this.hover(|style| style.bg(bg_hover_color).border_color(border_hover_color))
+            })
             .when(is_sticky, |this| this.block_mouse_except_scroll())
             .when(!is_sticky, |this| {
                 this.when(
@@ -6871,7 +6875,18 @@ impl ProjectPanel {
                                 .size(LabelSize::Small),
                         ),
                 ))
-            })
+            });
+        if floating {
+            // The row draws its own focus ring, in the color of a failed
+            // rename while there is one.
+            let state = floating_panes_style::RowState {
+                selected: is_marked,
+                ..Default::default()
+            };
+            floating_panes_style::wrap_floating_row(row, state, cx).id(frame_id)
+        } else {
+            row
+        }
     }
 
     fn render_folder_elements(

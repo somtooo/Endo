@@ -658,8 +658,16 @@ impl ThreadsArchiveView {
 
                 let archived_color = Color::Custom(cx.theme().colors().icon_muted.opacity(0.6));
 
+                // The title fade paints this color over the row's edge, so it must match
+                // the sidebar behind the row, which is the gap color when floating panes are on.
+                let row_base_bg = if floating_panes_style::is_enabled(cx) {
+                    floating_panes_style::gap_color(cx)
+                } else {
+                    cx.theme().colors().panel_background
+                };
+
                 let base = ThreadItem::new(id, thread.display_title())
-                    .base_bg(cx.theme().colors().panel_background)
+                    .base_bg(row_base_bg)
                     .icon(icon)
                     .when(is_archived, |this| {
                         this.archived(true)

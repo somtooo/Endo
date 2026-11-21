@@ -649,8 +649,19 @@ pub fn render_table_row(
         .id(("table_row", row_index))
         .size_full()
         .when_some(bg, |row, bg| row.bg(bg))
-        .when(table_context.show_row_hover, |row| {
-            row.hover(|s| s.bg(cx.theme().colors().element_hover.opacity(0.6)))
+        .map(|row| {
+            if floating_panes_style::is_enabled(cx) {
+                // Rows are rounded like every other row while panes float,
+                // but not inset, so that their cells stay under the headers.
+                row.rounded(floating_panes_style::ROW_CORNER_RADIUS)
+                    .when(table_context.show_row_hover, |row| {
+                        row.hover(|s| s.bg(cx.theme().colors().ghost_element_hover))
+                    })
+            } else {
+                row.when(table_context.show_row_hover, |row| {
+                    row.hover(|s| s.bg(cx.theme().colors().element_hover.opacity(0.6)))
+                })
+            }
         });
 
     let pinned_cols = table_context.pinned_cols;

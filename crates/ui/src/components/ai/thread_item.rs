@@ -347,8 +347,10 @@ impl RenderOnce for ThreadItem {
             icon_container().child(agent_icon).into_any_element()
         };
 
+        let floating = floating_panes_style::is_enabled(cx);
         let title = self.title;
         let highlight_positions = self.highlight_positions;
+        let title_label_color = self.title_label_color.unwrap_or(Color::Emphasized);
 
         let title_label = if let Some(title_slot) = self.title_slot {
             title_slot
@@ -366,12 +368,12 @@ impl RenderOnce for ThreadItem {
                 .into_any_element()
         } else if highlight_positions.is_empty() {
             Label::new(title)
-                .when_some(self.title_label_color, |label, color| label.color(color))
+                .color(title_label_color)
                 .when(!opaque_window, |label| label.truncate())
                 .into_any_element()
         } else {
             HighlightedLabel::new(title, highlight_positions)
-                .when_some(self.title_label_color, |label, color| label.color(color))
+                .color(title_label_color)
                 .when(!opaque_window, |label| label.truncate())
                 .into_any_element()
         };
@@ -430,13 +432,15 @@ impl RenderOnce for ThreadItem {
             .w_full()
             .py_1()
             .px_1p5()
-            .when(self.selected, |s| s.bg(color.ghost_element_selected))
-            .border_1()
-            .border_r_2()
-            .border_color(gpui::transparent_black())
-            .when(self.focused, |s| s.border_color(color.panel_focused_border))
-            .when(self.rounded, |s| s.rounded_sm())
-            .hover(|s| s.bg(color.ghost_element_hover))
+            .when(!floating, |s| {
+                s.when(self.selected, |s| s.bg(color.ghost_element_selected))
+                    .border_1()
+                    .border_r_2()
+                    .border_color(gpui::transparent_black())
+                    .when(self.focused, |s| s.border_color(color.panel_focused_border))
+                    .when(self.rounded, |s| s.rounded_sm())
+                    .hover(|s| s.bg(color.ghost_element_hover))
+            })
             .active(|s| s.bg(color.ghost_element_active))
             .on_hover(self.on_hover)
             .child(
@@ -632,6 +636,14 @@ impl RenderOnce for ThreadItem {
                 }))
             })
             .when_some(self.on_click, |this, on_click| this.on_click(on_click))
+            .map(|row| {
+                let state = floating_panes_style::RowState {
+                    selected: self.selected,
+                    focused: self.focused,
+                    inert: false,
+                };
+                floating_panes_style::floating_row(row, state, cx)
+            })
     }
 }
 

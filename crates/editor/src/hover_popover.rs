@@ -1717,7 +1717,15 @@ impl DiagnosticPopover {
         div()
             .id("diagnostic")
             .occlude()
-            .elevation_2_borderless(cx)
+            .map(|this| {
+                // While panes float, the popover has the edge of every other
+                // pop-up, and the severity colors are a block inside of it.
+                if floating_panes_style::is_enabled(cx) {
+                    this.elevation_2(cx).p(floating_panes_style::BLOCK_INSET)
+                } else {
+                    this.elevation_2_borderless(cx)
+                }
+            })
             .child(
                 canvas(
                     {
@@ -1765,7 +1773,13 @@ impl DiagnosticPopover {
                     .bg(self.background_color)
                     .border_1()
                     .border_color(self.border_color)
-                    .rounded_lg()
+                    .map(|this| {
+                        if floating_panes_style::is_enabled(cx) {
+                            this.rounded(floating_panes_style::BLOCK_CORNER_RADIUS)
+                        } else {
+                            this.rounded_lg()
+                        }
+                    })
                     .child(
                         div()
                             .id("diagnostic-content-container")

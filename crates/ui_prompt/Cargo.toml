@@ -17,6 +17,7 @@ doctest = false
 default = []
 
 [dependencies]
+floating_panes_style.workspace = true
 gpui.workspace = true
 markdown.workspace = true
 menu.workspace = true

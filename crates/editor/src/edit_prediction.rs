@@ -1245,7 +1245,9 @@ impl Editor {
                         h_flex()
                             .elevation_2(cx)
                             .border(BORDER_WIDTH)
-                            .border_color(cx.theme().colors().border)
+                            .when(!floating_panes_style::is_enabled(cx), |el| {
+                                el.border_color(cx.theme().colors().border)
+                            })
                             .when(keybind_display.missing_accept_keystroke, |el| {
                                 el.border_color(cx.theme().status().error)
                             })
@@ -1368,7 +1370,9 @@ impl Editor {
                 .max_w(max_width)
                 .flex_1()
                 .elevation_2(cx)
-                .border_color(cx.theme().colors().border)
+                .when(!floating_panes_style::is_enabled(cx), |el| {
+                    el.border_color(cx.theme().colors().border)
+                })
                 .child(
                     div()
                         .flex_1()

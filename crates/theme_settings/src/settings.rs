@@ -101,6 +101,9 @@ pub struct ThemeSettings {
     pub ui_density: UiDensity,
     /// The amount of fading applied to unnecessary code.
     pub unnecessary_code_fade: f32,
+    /// Whether panes float. It lives here, rather than with the other
+    /// workspace settings, because the theme's text colors depend on it.
+    pub floating_panes: bool,
 }
 
 /// Returns the name of the default theme for the given [`Appearance`].
@@ -788,6 +791,7 @@ impl settings::Settings for ThemeSettings {
             icon_theme: icon_theme_selection,
             ui_density: ui_density_from_settings(content.ui_density.unwrap_or_default()),
             unnecessary_code_fade: content.unnecessary_code_fade.unwrap().0.clamp(0.0, 0.9),
+            floating_panes: settings_content.workspace.floating_panes.unwrap(),
         }
     }
 }

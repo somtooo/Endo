@@ -123,9 +123,10 @@ impl ModuleList {
 
     fn render_entry(&mut self, ix: usize, cx: &mut Context<Self>) -> AnyElement {
         let module = self.entries[ix].clone();
+        let floating = floating_panes_style::is_enabled(cx);
+        let selected = Some(ix) == self.selected_ix;
 
         v_flex()
-            .rounded_md()
             .w_full()
             .group("")
             .id(("module-list", ix))
@@ -148,9 +149,10 @@ impl ModuleList {
                 })
             })
             .p_1()
-            .hover(|s| s.bg(cx.theme().colors().element_hover))
-            .when(Some(ix) == self.selected_ix, |s| {
-                s.bg(cx.theme().colors().element_hover)
+            .when(!floating, |this| {
+                this.rounded_md()
+                    .hover(|s| s.bg(cx.theme().colors().element_hover))
+                    .when(selected, |s| s.bg(cx.theme().colors().element_hover))
             })
             .child(h_flex().gap_0p5().text_ui_sm(cx).child(module.name.clone()))
             .child(
@@ -159,7 +161,13 @@ impl ModuleList {
                     .text_color(cx.theme().colors().text_muted)
                     .when_some(module.path, |this, path| this.child(path)),
             )
-            .into_any()
+            .map(|row| {
+                let state = floating_panes_style::RowState {
+                    selected,
+                    ..Default::default()
+                };
+                floating_panes_style::floating_row(row, state, cx)
+            })
     }
 
     #[cfg(test)]

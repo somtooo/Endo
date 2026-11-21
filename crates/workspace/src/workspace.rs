@@ -19,6 +19,7 @@ pub mod searchable;
 pub mod security_modal;
 pub mod shared_screen;
 pub use shared_screen::SharedScreen;
+pub mod floating_panes;
 pub mod focus_follows_mouse;
 mod status_bar;
 pub mod tasks;
@@ -417,6 +418,8 @@ actions!(
         CloseAllDocks,
         /// Toggles all docks.
         ToggleAllDocks,
+        /// Turns floating panes on or off.
+        ToggleFloatingPanes,
         /// Closes the current window.
         CloseWindow,
         /// Closes the current project.
@@ -8485,6 +8488,7 @@ impl Workspace {
             .on_action(cx.listener(Self::reopen_last_picker))
             .on_action(cx.listener(Self::toggle_edit_predictions_all_files))
             .on_action(cx.listener(Self::toggle_theme_mode))
+            .on_action(cx.listener(Self::toggle_floating_panes))
             .on_action(cx.listener(|workspace, _: &Unfollow, window, cx| {
                 let pane = workspace.active_pane().clone();
                 workspace.unfollow_in_pane(&pane, window, cx);
@@ -9085,8 +9089,19 @@ impl Workspace {
             .flex()
             .overflow_hidden()
             .flex_none()
-            .child(dock.clone())
-            .children(leader_border);
+            .map(|this| {
+                if floating_panes_style::is_enabled(cx) && dock.read(cx).visible_panel().is_some() {
+                    let content = div()
+                        .relative()
+                        .size_full()
+                        .child(dock.clone())
+                        .children(leader_border)
+                        .into_any_element();
+                    floating_panes::float(this, content, cx)
+                } else {
+                    this.child(dock.clone()).children(leader_border)
+                }
+            });
 
         // Apply sizing only when the dock is open. When closed the dock is still
         // included in the element tree so its focus handle remains mounted — without
@@ -9292,13 +9307,28 @@ impl Workspace {
                 this.track_focus(&self.region_focus_handles.editor)
             })
             .size_full()
-            .child(self.center.render(
-                self.zoomed.as_ref(),
-                self.maximized_pane.as_ref(),
-                render_cx,
-                window,
-                cx,
-            ))
+            .map(|this| {
+                let center = self
+                    .center
+                    .render(
+                        self.zoomed.as_ref(),
+                        self.maximized_pane.as_ref(),
+                        render_cx,
+                        window,
+                        cx,
+                    )
+                    .into_any_element();
+                if floating_panes_style::is_enabled(cx) {
+                    let content = div()
+                        .size_full()
+                        .bg(cx.theme().colors().editor_background)
+                        .child(center)
+                        .into_any_element();
+                    floating_panes::float(this, content, cx)
+                } else {
+                    this.child(center)
+                }
+            })
     }
 
     pub fn for_window(window: &Window, cx: &App) -> Option<Entity<Workspace>> {
@@ -9435,6 +9465,19 @@ impl Workspace {
         let show_edit_predictions = all_language_settings(None, cx).show_edit_predictions(None, cx);
         update_settings_file(fs, cx, move |file, _| {
             file.project.all_languages.defaults.show_edit_predictions = Some(!show_edit_predictions)
+        });
+    }
+
+    fn toggle_floating_panes(
+        &mut self,
+        _: &ToggleFloatingPanes,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let fs = self.project().read(cx).fs().clone();
+        let floating = floating_panes_style::is_enabled(cx);
+        settings::update_settings_file(fs, cx, move |settings, _cx| {
+            settings.workspace.floating_panes = Some(!floating);
         });
     }
 
@@ -10105,13 +10148,26 @@ impl Render for Workspace {
             && self.active_item(cx).is_some();
         let pad_zoomed_pane =
             self.centered_layout && self.zoomed.is_some() && self.zoomed_position.is_none();
+        let floating = floating_panes_style::is_enabled(cx);
+        let workspace_edges = floating_panes::workspace_edges(
+            self.multi_workspace
+                .as_ref()
+                .and_then(|multi_workspace| multi_workspace.upgrade())
+                .map(|multi_workspace| multi_workspace.read(cx).sidebar_render_state(cx)),
+        );
         let render_padding = |size| {
             (size > 0.0).then(|| {
-                div()
-                    .h_full()
-                    .w(relative(size))
-                    .bg(cx.theme().colors().editor_background)
-                    .border_color(cx.theme().colors().pane_group_border)
+                div().h_full().w(relative(size)).map(|this| {
+                    // Floating panes show the workspace background next to
+                    // the centered surface.
+                    if floating {
+                        this.bg(floating_panes::gap_color(cx))
+                            .border_color(gpui::transparent_black())
+                    } else {
+                        this.bg(cx.theme().colors().editor_background)
+                            .border_color(cx.theme().colors().pane_group_border)
+                    }
+                })
             })
         };
         let render_centered_paddings = |enabled: bool| {
@@ -10214,19 +10270,28 @@ impl Render for Workspace {
                     .child(
                         div()
                             .id("workspace")
-                            .bg(colors.background)
+                            // Floating panes paint the background themselves,
+                            // see `floating_panes::backdrop`.
+                            .when(!floating, |this| this.bg(colors.background))
                             .relative()
                             .flex_1()
                             .w_full()
                             .flex()
                             .flex_col()
                             .overflow_hidden()
-                            .border_t_1()
-                            .border_b_1()
-                            .border_color(colors.border)
+                            .map(|this| {
+                                // The title bar and status bar sit on the same
+                                // backdrop as floating panes. A line between
+                                // them and the panes would box the panes in.
+                                if floating {
+                                    floating_panes::workspace_outset(this, workspace_edges, cx)
+                                } else {
+                                    this.border_t_1().border_b_1().border_color(colors.border)
+                                }
+                            })
                             .child({
                                 let this = cx.entity();
-                                canvas(
+                                let bounds_canvas = canvas(
                                     move |bounds, window, cx| {
                                         this.update(cx, |this, cx| {
                                             let bounds_changed = this.bounds != bounds;
@@ -10261,8 +10326,19 @@ impl Render for Workspace {
                                     },
                                     |_, _, _, _| {},
                                 )
-                                .absolute()
-                                .size_full()
+                                .absolute();
+                                // Dock sizes are measured from the edges of
+                                // these bounds, so they have to exclude the
+                                // padding around floating panes.
+                                if floating {
+                                    bounds_canvas
+                                        .top(workspace_edges.top)
+                                        .right(workspace_edges.right)
+                                        .bottom(workspace_edges.bottom)
+                                        .left(workspace_edges.left)
+                                } else {
+                                    bounds_canvas.size_full()
+                                }
                             })
                             .when(self.zoomed.is_none(), |this| {
                                 this.on_drag_move(cx.listener(
@@ -10572,6 +10648,27 @@ impl Render for Workspace {
                                         })
                                         .into_any_element(),
                                 };
+                                if floating {
+                                    return Some(
+                                        floating_panes::workspace_outset(
+                                            div().occlude().absolute().inset_0(),
+                                            workspace_edges,
+                                            cx,
+                                        )
+                                        .child(
+                                            floating_panes::float(
+                                                div().size_full(),
+                                                div()
+                                                    .size_full()
+                                                    .bg(colors.editor_background)
+                                                    .child(zoomed_element)
+                                                    .into_any_element(),
+                                                cx,
+                                            ),
+                                        ),
+                                    );
+                                }
+
                                 let overlay = div()
                                     .occlude()
                                     .absolute()
@@ -12624,7 +12721,7 @@ pub(crate) fn client_side_decorations_with_rounded_corners(
     };
     let radius = |rounded| {
         if rounded {
-            theme::CLIENT_SIDE_DECORATION_ROUNDING
+            floating_panes::window_corner_radius(cx)
         } else {
             px(0.0)
         }
@@ -20295,6 +20392,45 @@ mod tests {
             cx.set_global(db::AppDatabase::test_new());
             theme_settings::init(theme::LoadThemes::JustBase, cx);
         });
+    }
+
+    #[gpui::test]
+    async fn test_toggle_floating_panes_flips_the_setting(cx: &mut TestAppContext) {
+        init_test(cx);
+
+        let fs = FakeFs::new(cx.executor());
+        let settings_fs: Arc<dyn fs::Fs> = fs.clone();
+        let project = Project::test(fs.clone(), [], cx).await;
+        let (workspace, cx) =
+            cx.add_window_view(|window, cx| Workspace::test_new(project.clone(), window, cx));
+
+        let read_setting = async || {
+            let settings_text = SettingsStore::load_settings(&settings_fs).await.unwrap();
+            let parsed: serde_json::Value =
+                settings::parse_json_with_comments(&settings_text).unwrap();
+            parsed["floating_panes"].clone()
+        };
+
+        workspace.update_in(cx, |workspace, window, cx| {
+            assert!(!floating_panes_style::is_enabled(cx));
+            workspace.toggle_floating_panes(&ToggleFloatingPanes, window, cx);
+        });
+        cx.executor().advance_clock(Duration::from_millis(200));
+        cx.run_until_parked();
+        assert_eq!(read_setting().await, serde_json::json!(true));
+
+        cx.update_global(|store: &mut SettingsStore, cx| {
+            store.update_user_settings(cx, |settings| {
+                settings.workspace.floating_panes = Some(true);
+            });
+        });
+        workspace.update_in(cx, |workspace, window, cx| {
+            assert!(floating_panes_style::is_enabled(cx));
+            workspace.toggle_floating_panes(&ToggleFloatingPanes, window, cx);
+        });
+        cx.executor().advance_clock(Duration::from_millis(200));
+        cx.run_until_parked();
+        assert_eq!(read_setting().await, serde_json::json!(false));
     }
 
     #[gpui::test]

@@ -1,7 +1,10 @@
 use std::sync::Arc;
 
 use component::{Component, ComponentScope, example_group_with_title, single_example};
-use gpui::{AnyElement, AnyView, ClickEvent, MouseButton, MouseDownEvent, Pixels, Role, px};
+use gpui::{
+    AnyElement, AnyView, Bounds, ClickEvent, Global, GlobalElementId, InspectorElementId, LayoutId,
+    MouseButton, MouseDownEvent, Pixels, Role, px,
+};
 use smallvec::SmallVec;
 
 use crate::{Disclosure, prelude::*};
@@ -297,6 +300,15 @@ impl ParentElement for ListItem {
 
 impl RenderOnce for ListItem {
     fn render(self, _window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let floating = floating_panes_style::is_enabled(cx);
+        // While panes float, a row in a dock is a rounded row inset from the
+        // edges of the dock, like every other row there.
+        let inset = self.inset || (floating && self.dock.is_some());
+        let floating_row_state = floating_panes_style::RowState {
+            selected: self.selected && self.selectable && !self.disabled,
+            focused: self.focused == Some(true) && !self.disabled,
+            inert: !self.selectable || self.disabled,
+        };
         h_flex()
             .id(self.id)
             .when_some(self.group_name, |this, group| this.group(group))
@@ -304,19 +316,25 @@ impl RenderOnce for ListItem {
             .when_some(self.height, |this, height| this.h(height))
             .relative()
             // When an item is inset draw the indent spacing outside of the item
-            .when(self.inset, |this| {
+            .when(inset, |this| {
                 this.ml(self.indent_level as f32 * self.indent_step_size)
-                    .px(DynamicSpacing::Base04.rems(cx))
+                    .when(!floating, |this| this.px(DynamicSpacing::Base04.rems(cx)))
             })
-            .when(!self.inset, |this| {
+            .when(!inset, |this| {
                 this.when_some(self.focused, |this, focused| {
+                    // While panes float, focus is one ring all around, without
+                    // the bar on the side that faces the editor.
                     this.border_1()
-                        .when_some(self.dock, |this, dock| match dock {
+                        .when_some(self.dock.filter(|_| !floating), |this, dock| match dock {
                             DockSide::Left => this.border_l_2(),
                             DockSide::Right => this.border_r_2(),
                         })
                         .when(focused && !self.disabled, |this| {
-                            this.border_color(cx.theme().colors().border_focused)
+                            this.border_color(if floating {
+                                cx.theme().colors().panel_focused_border
+                            } else {
+                                cx.theme().colors().border_focused
+                            })
                         })
                 })
                 .when(self.selectable && !self.disabled, |this| {
@@ -367,7 +385,7 @@ impl RenderOnce for ListItem {
                         ListItemSpacing::ExtraDense => this.py_neg_px(),
                         ListItemSpacing::Sparse => this.py_1(),
                     })
-                    .when(self.inset, |this| {
+                    .when(inset && !floating, |this| {
                         this.when_some(self.focused, |this, focused| {
                             if focused && !self.disabled {
                                 this.border_1()
@@ -401,12 +419,15 @@ impl RenderOnce for ListItem {
                     })
                     .when_some(self.tooltip, |this, tooltip| this.tooltip(tooltip))
                     .map(|this| {
-                        if self.inset {
-                            this.rounded_sm()
+                        if inset {
+                            this.when(!floating, |this| this.rounded_sm())
                         } else {
                             // When an item is not inset draw the indent spacing inside of the item
                             this.ml(self.indent_level as f32 * self.indent_step_size)
                         }
+                    })
+                    .when(floating && inset && !floating_row_state.inert, |this| {
+                        this.active(|style| style.bg(cx.theme().colors().ghost_element_active))
                     })
                     .children(self.toggle.map(|is_open| {
                         div()
@@ -421,8 +442,8 @@ impl RenderOnce for ListItem {
                                     .on_toggle_expanded(self.on_toggle),
                             )
                     }))
-                    .child(
-                        h_flex()
+                    .child({
+                        let content = h_flex()
                             .flex_grow_1()
                             .flex_shrink_0()
                             .flex_basis(relative(0.25))
@@ -435,8 +456,15 @@ impl RenderOnce for ListItem {
                                 }
                             })
                             .children(self.start_slot)
-                            .children(self.children),
-                    )
+                            .children(self.children);
+                        // While panes float, the default text of the selected
+                        // row stands out, like a title.
+                        if floating && self.selected && !self.disabled {
+                            SelectedRowScope(content.into_any_element()).into_any_element()
+                        } else {
+                            content.into_any_element()
+                        }
+                    })
                     .when(self.end_slot.is_some(), |this| this.justify_between())
                     .map(|this| match self.end_slot_visibility {
                         EndSlotVisibility::Always if let Some(end_slot) = self.end_slot => {
@@ -468,8 +496,84 @@ impl RenderOnce for ListItem {
                                 }),
                         ),
                         _ => this,
+                    })
+                    .map(|this| {
+                        if inset {
+                            floating_panes_style::floating_row(this, floating_row_state, cx)
+                        } else {
+                            this.into_any_element()
+                        }
                     }),
             )
+    }
+}
+
+/// How many selected rows are being laid out around the element that is
+/// being laid out.
+#[derive(Default)]
+struct SelectedRowDepth(usize);
+
+impl Global for SelectedRowDepth {}
+
+/// Whether the element being laid out is inside of a selected row, where
+/// [`Color::Default`] text is [`Color::Emphasized`].
+pub(crate) fn is_inside_selected_row(cx: &App) -> bool {
+    cx.try_global::<SelectedRowDepth>()
+        .is_some_and(|depth| depth.0 > 0)
+}
+
+/// Lays out its child as the content of a selected row. Labels are rendered
+/// while their parent is laid out, so they can ask [`is_inside_selected_row`].
+struct SelectedRowScope(AnyElement);
+
+impl Element for SelectedRowScope {
+    type RequestLayoutState = ();
+    type PrepaintState = ();
+
+    fn id(&self) -> Option<ElementId> {
+        None
+    }
+
+    fn source_location(&self) -> Option<&'static std::panic::Location<'static>> {
+        None
+    }
+
+    fn request_layout(
+        &mut self,
+        _id: Option<&GlobalElementId>,
+        _inspector_id: Option<&InspectorElementId>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> (LayoutId, Self::RequestLayoutState) {
+        cx.default_global::<SelectedRowDepth>().0 += 1;
+        let layout_id = self.0.request_layout(window, cx);
+        cx.default_global::<SelectedRowDepth>().0 -= 1;
+        (layout_id, ())
+    }
+
+    fn prepaint(
+        &mut self,
+        _id: Option<&GlobalElementId>,
+        _inspector_id: Option<&InspectorElementId>,
+        _bounds: Bounds<Pixels>,
+        _request_layout: &mut Self::RequestLayoutState,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        self.0.prepaint(window, cx);
+    }
+
+    fn paint(
+        &mut self,
+        _id: Option<&GlobalElementId>,
+        _inspector_id: Option<&InspectorElementId>,
+        _bounds: Bounds<Pixels>,
+        _request_layout: &mut Self::RequestLayoutState,
+        _prepaint: &mut Self::PrepaintState,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        self.0.paint(window, cx);
     }
 }
 

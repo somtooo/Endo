@@ -458,14 +458,23 @@ fn render_debugger_tab(
                 .cursor_pointer()
                 .id(format!("debugger_tab_{}", item.item_id().as_u64()))
                 .p_1()
-                .rounded_sm()
                 .map(|s| {
-                    if selected {
-                        s.bg(colors.text_accent.opacity(0.08))
+                    // While panes float, the tabs are pills, like the tabs of
+                    // a pane.
+                    if floating_panes_style::is_enabled(cx) {
+                        floating_panes_style::style_pill(
+                            s.flex().items_center(),
+                            selected,
+                            Tab::container_height(cx),
+                            cx,
+                        )
+                    } else if selected {
+                        s.rounded_sm()
+                            .bg(colors.text_accent.opacity(0.08))
                             .hover(|s| s.bg(colors.text_accent.opacity(0.25)))
                             .text_color(colors.text_accent)
                     } else {
-                        s.hover(|s| s.bg(colors.element_hover))
+                        s.rounded_sm().hover(|s| s.bg(colors.element_hover))
                     }
                 })
                 .when(deemphasized, |s| s.opacity(0.8))

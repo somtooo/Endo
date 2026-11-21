@@ -64,10 +64,15 @@ impl DiffHunkRenderer for UnstagedDiffHunkRenderer {
             .border_x_1()
             .border_b_1()
             .border_color(cx.theme().colors().border_variant)
-            .rounded_b_lg()
             .bg(cx.theme().colors().editor_background)
             .block_mouse_except_scroll()
-            .shadow_md()
+            .map(|el| {
+                if floating_panes_style::is_enabled(cx) {
+                    floating_panes_style::style_hanging_tab(el, cx)
+                } else {
+                    el.rounded_b_lg().shadow_md()
+                }
+            })
             .child(
                 Button::new(("stage", row as u64), "Stage")
                     .alpha(if status.is_pending() { 0.66 } else { 1.0 })

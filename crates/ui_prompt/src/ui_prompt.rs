@@ -171,7 +171,25 @@ impl Render for ZedPromptRenderer {
                         .when(!tiling.bottom, |this| this.bottom(inset))
                         .when(!tiling.left, |this| this.left(inset))
                         .when(!tiling.right, |this| this.right(inset))
-                        .rounded_client_corners(tiling),
+                        .map(|this| {
+                            // While panes float, the window's corners are
+                            // rounder, and the dialog's backdrop follows them.
+                            if floating_panes_style::is_enabled(cx) {
+                                let radius = floating_panes_style::window_corner_radius(cx);
+                                this.when(!tiling.top && !tiling.left, |this| {
+                                    this.rounded_tl(radius)
+                                })
+                                .when(!tiling.top && !tiling.right, |this| this.rounded_tr(radius))
+                                .when(!tiling.bottom && !tiling.left, |this| {
+                                    this.rounded_bl(radius)
+                                })
+                                .when(!tiling.bottom && !tiling.right, |this| {
+                                    this.rounded_br(radius)
+                                })
+                            } else {
+                                this.rounded_client_corners(tiling)
+                            }
+                        }),
                 })
                 .items_center()
                 .justify_center()

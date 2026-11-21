@@ -1325,13 +1325,15 @@ impl VariableList {
             .id(entry.item_id())
             .group("variable_list_entry")
             .pl_2()
-            .border_1()
-            .border_r_2()
-            .border_color(border_color)
+            .when(!floating_panes_style::is_enabled(cx), |this| {
+                this.border_1()
+                    .border_r_2()
+                    .border_color(border_color)
+                    .hover(|style| style.bg(bg_hover_color))
+            })
             .flex()
             .w_full()
             .h_full()
-            .hover(|style| style.bg(bg_hover_color))
             .on_click(cx.listener({
                 let path = path.clone();
                 move |this, _, _window, cx| {
@@ -1417,7 +1419,13 @@ impl VariableList {
                     .icon_size(ui::IconSize::Indicator),
                 ),
             )
-            .into_any()
+            .map(|row| {
+                let state = floating_panes_style::RowState {
+                    selected: is_selected,
+                    ..Default::default()
+                };
+                floating_panes_style::floating_row(row, state, cx)
+            })
     }
 
     fn render_scope(
@@ -1454,13 +1462,15 @@ impl VariableList {
             .id(var_ref as usize)
             .group("variable_list_entry")
             .pl_2()
-            .border_1()
-            .border_r_2()
-            .border_color(border_color)
+            .when(!floating_panes_style::is_enabled(cx), |this| {
+                this.border_1()
+                    .border_r_2()
+                    .border_color(border_color)
+                    .hover(|style| style.bg(bg_hover_color))
+            })
             .flex()
             .w_full()
             .h_full()
-            .hover(|style| style.bg(bg_hover_color))
             .on_click(cx.listener({
                 move |this, _, _window, cx| {
                     this.selection = Some(path.clone());
@@ -1490,7 +1500,13 @@ impl VariableList {
                             .child(scope.name.clone()),
                     ),
             )
-            .into_any()
+            .map(|row| {
+                let state = floating_panes_style::RowState {
+                    selected: is_selected,
+                    ..Default::default()
+                };
+                floating_panes_style::floating_row(row, state, cx)
+            })
     }
 
     fn render_variable(
@@ -1534,12 +1550,14 @@ impl VariableList {
             .id(variable.item_id())
             .group("variable_list_entry")
             .pl_2()
-            .border_1()
-            .border_r_2()
-            .border_color(border_color)
+            .when(!floating_panes_style::is_enabled(cx), |this| {
+                this.border_1()
+                    .border_r_2()
+                    .border_color(border_color)
+                    .hover(|style| style.bg(bg_hover_color))
+            })
             .h_4()
             .size_full()
-            .hover(|style| style.bg(bg_hover_color))
             .on_click(cx.listener({
                 let path = path.clone();
                 move |this, _, _window, cx| {
@@ -1600,7 +1618,13 @@ impl VariableList {
                         )),
                 ),
             )
-            .into_any()
+            .map(|row| {
+                let state = floating_panes_style::RowState {
+                    selected: is_selected,
+                    ..Default::default()
+                };
+                floating_panes_style::floating_row(row, state, cx)
+            })
     }
 }
 

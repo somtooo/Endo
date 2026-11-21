@@ -54,7 +54,7 @@ use std::mem;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
-use theme::{ActiveTheme, CLIENT_SIDE_DECORATION_ROUNDING};
+use theme::ActiveTheme;
 use ui::{
     AgentThreadStatus, CommonAnimationExt, ContextMenu, ContextMenuEntry, Divider, GradientFade,
     HighlightedLabel, KeyBinding, PopoverMenu, PopoverMenuHandle, ProjectEmptyState, ScrollAxes,
@@ -2461,7 +2461,13 @@ impl Sidebar {
         if is_group_header_after_first {
             v_flex()
                 .w_full()
-                .border_t_1()
+                .map(|this| {
+                    if floating_panes_style::is_enabled(cx) {
+                        this.pt_1()
+                    } else {
+                        this.border_t_1()
+                    }
+                })
                 .border_color(cx.theme().colors().border)
                 .child(rendered)
                 .into_any_element()
@@ -2529,10 +2535,15 @@ impl Sidebar {
 
         let color = cx.theme().colors();
         let sidebar_base_bg = if is_sticky {
+            floating_overlay_background(cx)
+        } else {
+            floating_background(cx)
+        }
+        .unwrap_or(if is_sticky {
             color.panel_background_for_overlay()
         } else {
             color.panel_background
-        };
+        });
 
         // The fade gradient renders as a visible patch on transparent windows,
         // so truncate the label instead.
@@ -2558,11 +2569,18 @@ impl Sidebar {
         let active_solid = base_bg.blend(color.ghost_element_active);
 
         let group_name_for_gradient = group_name.clone();
+        let floating = floating_panes_style::is_enabled(cx);
         let gradient_overlay = move || {
             GradientFade::new(base_bg, hover_solid, active_solid)
                 .width(px(92.0))
                 .right(px(-2.0))
                 .gradient_stop(0.7)
+                // While panes float, the header has a 1px border all around
+                // and rounded corners, and the fade has to end where they do.
+                .when(floating, |this| {
+                    this.right(px(-1.0))
+                        .rounded_r(floating_panes_style::ROW_CORNER_RADIUS)
+                })
                 .when(!has_filter, |this| {
                     this.group_name(group_name_for_gradient.clone())
                 })
@@ -2578,18 +2596,22 @@ impl Sidebar {
             .pl_2()
             .pr_1p5()
             .justify_between()
-            .border_1()
-            .border_r_2()
-            .map(|this| {
-                if is_focused {
-                    this.border_color(color.panel_focused_border)
-                } else {
-                    this.border_color(gpui::transparent_black())
-                }
+            .when(!floating, |this| {
+                this.border_1()
+                    .border_r_2()
+                    .map(|this| {
+                        if is_focused {
+                            this.border_color(color.panel_focused_border)
+                        } else {
+                            this.border_color(gpui::transparent_black())
+                        }
+                    })
+                    .when(!has_filter, |this| {
+                        this.hover(|s| s.bg(color.ghost_element_hover))
+                    })
             })
             .when(!has_filter, |this| {
-                this.hover(|s| s.bg(color.ghost_element_hover))
-                    .group_active(&group_name, |s| s.bg(color.ghost_element_active))
+                this.group_active(&group_name, |s| s.bg(color.ghost_element_active))
             })
             .child(
                 h_flex()
@@ -2702,6 +2724,12 @@ impl Sidebar {
                 }),
             )
             .block_mouse_except_scroll();
+        let state = floating_panes_style::RowState {
+            selected: false,
+            focused: is_focused,
+            inert: has_filter,
+        };
+        let header = floating_panes_style::floating_row(header, state, cx);
 
         if !is_collapsed && !has_threads {
             v_flex()
@@ -2724,7 +2752,7 @@ impl Sidebar {
                 )
                 .into_any_element()
         } else {
-            header.into_any_element()
+            header
         }
     }
 
@@ -3525,7 +3553,8 @@ impl Sidebar {
             .unwrap_or(px(0.));
 
         let color = cx.theme().colors();
-        let background = color.panel_background_for_overlay();
+        let background =
+            floating_overlay_background(cx).unwrap_or_else(|| color.panel_background_for_overlay());
 
         let element = v_flex()
             .absolute()
@@ -6535,7 +6564,7 @@ impl Sidebar {
         let id = SharedString::from(format!("thread-entry-{}", ix));
 
         let color = cx.theme().colors();
-        let sidebar_bg = color.panel_background;
+        let sidebar_bg = floating_background(cx).unwrap_or(color.panel_background);
         let button_hover_bg = color.element_background;
         let button_active_bg = color.element_active;
 
@@ -6867,7 +6896,7 @@ impl Sidebar {
         let timestamp = format_history_entry_timestamp(terminal.metadata.created_at);
         let is_hovered = self.hovered_thread_index == Some(ix);
         let color = cx.theme().colors();
-        let sidebar_bg = color.panel_background;
+        let sidebar_bg = floating_background(cx).unwrap_or(color.panel_background);
         let button_hover_bg = color.element_background;
         let button_active_bg = color.element_active;
         let metadata = terminal.metadata.clone();
@@ -7676,42 +7705,44 @@ impl Sidebar {
             .when(!right_window_controls, |this| this.pr_1p5())
             .gap_1()
             .when(!no_open_projects, |this| {
-                this.border_b_1()
-                    .border_color(cx.theme().colors().border)
-                    .when(traffic_lights, |this| {
-                        this.child(Divider::vertical().color(ui::DividerColor::Border))
-                    })
-                    .child(
-                        div()
-                            .debug_selector(|| "sidebar-header-search".into())
-                            .ml_1()
-                            .child(
-                                Icon::new(IconName::MagnifyingGlass)
-                                    .size(IconSize::Small)
-                                    .color(Color::Muted),
-                            ),
-                    )
-                    .child(self.render_filter_input(cx))
-                    .child(
-                        h_flex()
-                            .gap_1()
-                            .when(
-                                self.selection.is_some()
-                                    && !self.filter_editor.focus_handle(cx).is_focused(window),
-                                |this| this.child(KeyBinding::for_action(&FocusSidebarFilter, cx)),
+                this.when(!floating_panes_style::is_enabled(cx), |this| {
+                    this.border_b_1()
+                })
+                .border_color(cx.theme().colors().border)
+                .when(traffic_lights, |this| {
+                    this.child(Divider::vertical().color(ui::DividerColor::Border))
+                })
+                .child(
+                    div()
+                        .debug_selector(|| "sidebar-header-search".into())
+                        .ml_1()
+                        .child(
+                            Icon::new(IconName::MagnifyingGlass)
+                                .size(IconSize::Small)
+                                .color(Color::Muted),
+                        ),
+                )
+                .child(self.render_filter_input(cx))
+                .child(
+                    h_flex()
+                        .gap_1()
+                        .when(
+                            self.selection.is_some()
+                                && !self.filter_editor.focus_handle(cx).is_focused(window),
+                            |this| this.child(KeyBinding::for_action(&FocusSidebarFilter, cx)),
+                        )
+                        .when(has_query, |this| {
+                            this.child(
+                                IconButton::new("clear_filter", IconName::Close)
+                                    .icon_size(IconSize::Small)
+                                    .tooltip(Tooltip::text("Clear Search"))
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.reset_filter_editor_text(window, cx);
+                                        this.update_entries(cx);
+                                    })),
                             )
-                            .when(has_query, |this| {
-                                this.child(
-                                    IconButton::new("clear_filter", IconName::Close)
-                                        .icon_size(IconSize::Small)
-                                        .tooltip(Tooltip::text("Clear Search"))
-                                        .on_click(cx.listener(|this, _, window, cx| {
-                                            this.reset_filter_editor_text(window, cx);
-                                            this.update_entries(cx);
-                                        })),
-                                )
-                            }),
-                    )
+                        }),
+                )
             })
             .when(right_window_controls, |this| {
                 this
@@ -7800,7 +7831,9 @@ impl Sidebar {
             .p_1()
             .gap_1()
             .when(on_right, |this| this.flex_row_reverse())
-            .border_t_1()
+            .when(!floating_panes_style::is_enabled(cx), |this| {
+                this.border_t_1()
+            })
             .border_color(cx.theme().colors().border)
             .child(self.render_sidebar_toggle_button(cx))
             .child(
@@ -8266,6 +8299,21 @@ impl Focusable for Sidebar {
     }
 }
 
+/// While panes float, the sidebar does not. It is part of what they float on
+/// and takes its color.
+fn floating_background(cx: &App) -> Option<gpui::Hsla> {
+    floating_panes_style::is_enabled(cx).then(|| floating_panes_style::gap_color(cx))
+}
+
+/// [`floating_background`] for an overlay that rows scroll underneath, which
+/// must not let anything show through.
+fn floating_overlay_background(cx: &App) -> Option<gpui::Hsla> {
+    floating_background(cx).map(|mut background| {
+        background.a = 1.;
+        background
+    })
+}
+
 impl Render for Sidebar {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let _titlebar_height = ui::utils::platform_title_bar_height(window);
@@ -8273,7 +8321,8 @@ impl Render for Sidebar {
         let sticky_header = self.render_sticky_header(window, cx);
 
         let color = cx.theme().colors();
-        let bg = color.background.blend(color.panel_background);
+        let bg = floating_background(cx)
+            .unwrap_or_else(|| color.background.blend(color.panel_background));
 
         let no_open_projects = !self.contents.has_open_projects;
         let no_search_results = self.contents.entries.is_empty();
@@ -8339,22 +8388,33 @@ impl Render for Sidebar {
                             }
                         })
                         .when(on_left && !(tiling.top || tiling.left), |el| {
-                            el.rounded_tl(CLIENT_SIDE_DECORATION_ROUNDING)
+                            el.rounded_tl(floating_panes_style::window_corner_radius(cx))
                         })
                         .when(on_left && !(tiling.bottom || tiling.left), |el| {
-                            el.rounded_bl(CLIENT_SIDE_DECORATION_ROUNDING)
+                            el.rounded_bl(floating_panes_style::window_corner_radius(cx))
                         })
                         .when(!on_left && !(tiling.top || tiling.right), |el| {
-                            el.rounded_tr(CLIENT_SIDE_DECORATION_ROUNDING)
+                            el.rounded_tr(floating_panes_style::window_corner_radius(cx))
                         })
                         .when(!on_left && !(tiling.bottom || tiling.right), |el| {
-                            el.rounded_br(CLIENT_SIDE_DECORATION_ROUNDING)
+                            el.rounded_br(floating_panes_style::window_corner_radius(cx))
                         }),
                 }
             })
             .bg(bg)
-            .when(self.side(cx) == SidebarSide::Left, |el| el.border_r_1())
-            .when(self.side(cx) == SidebarSide::Right, |el| el.border_l_1())
+            .map(|el| {
+                let on_left = self.side(cx) == SidebarSide::Left;
+                if floating_panes_style::is_enabled(cx) {
+                    let padding = workspace::floating_panes::sidebar_padding(self.side(cx));
+                    el.pt(padding.top)
+                        .pr(padding.right)
+                        .pb(padding.bottom)
+                        .pl(padding.left)
+                } else {
+                    el.when(on_left, |el| el.border_r_1())
+                        .when(!on_left, |el| el.border_l_1())
+                }
+            })
             .border_color(color.border)
             .map(|this| match &self.view {
                 SidebarView::ThreadList => this

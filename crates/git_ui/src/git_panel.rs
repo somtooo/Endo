@@ -7803,6 +7803,7 @@ impl GitPanel {
         };
 
         let focus_handle = self.focus_handle.clone();
+        let floating = floating_panes_style::is_enabled(cx);
         let tab = |id: ElementId,
                    active: bool,
                    show_changes: bool,
@@ -7814,16 +7815,29 @@ impl GitPanel {
             h_flex()
                 .cursor_pointer()
                 .id(id)
-                .h_full()
                 .py_1()
                 .gap_1()
                 .flex_1()
                 .justify_center()
-                .hover(|s| s.bg(cx.theme().colors().element_hover))
-                .border_b_1()
-                .when(!active, |s| {
-                    s.bg(cx.theme().colors().editor_background.opacity(0.6))
-                        .border_color(cx.theme().colors().border.opacity(0.6))
+                .map(|this| {
+                    // While panes float, the tabs are pills, like the tabs of
+                    // a pane.
+                    if floating {
+                        floating_panes_style::style_pill(
+                            this,
+                            active,
+                            Tab::container_height(cx),
+                            cx,
+                        )
+                    } else {
+                        this.h_full()
+                            .hover(|s| s.bg(cx.theme().colors().element_hover))
+                            .border_b_1()
+                            .when(!active, |s| {
+                                s.bg(cx.theme().colors().editor_background.opacity(0.6))
+                                    .border_color(cx.theme().colors().border.opacity(0.6))
+                            })
+                    }
                 })
                 .child(Label::new(label.clone()).when(!active, |this| this.color(Color::Muted)))
                 .when(show_changes && changes_count > 0, |this| {
@@ -7847,6 +7861,10 @@ impl GitPanel {
             .relative()
             .h(Tab::container_height(cx))
             .w_full()
+            .when(floating, |this| {
+                this.px(floating_panes_style::PILL_GAP)
+                    .gap(floating_panes_style::PILL_GAP)
+            })
             .child(tab(
                 ElementId::Name("changes-tab".into()),
                 active_tab == GitPanelTab::Changes,
@@ -7855,11 +7873,13 @@ impl GitPanel {
                 GitPanelTab::Changes,
                 ActivateChangesTab.boxed_clone(),
             ))
-            .child(
-                Divider::vertical()
-                    .color(ui::DividerColor::BorderFaded)
-                    .h_full(),
-            )
+            .when(!floating, |this| {
+                this.child(
+                    Divider::vertical()
+                        .color(ui::DividerColor::BorderFaded)
+                        .h_full(),
+                )
+            })
             .child(tab(
                 ElementId::Name("history-tab".into()),
                 active_tab != GitPanelTab::Changes,
@@ -8291,6 +8311,7 @@ impl GitPanel {
                                     let workspace = workspace.clone();
                                     let repo = repo_weak.clone();
                                     let sha_for_click = sha_string;
+                                    let floating = floating_panes_style::is_enabled(cx);
 
                                     let dot_separator = || {
                                         Label::new("•")
@@ -8317,18 +8338,26 @@ impl GitPanel {
                                                 )
                                             },
                                         )
-                                        .when_else(
-                                            is_active,
-                                            |this| this.bg(cx.theme().colors().element_selected),
-                                            |this| {
-                                                this.hover(|s| {
-                                                    s.bg(cx.theme().colors().element_hover)
-                                                })
-                                                .when(is_context_menu_target, |this| {
-                                                    this.bg(cx.theme().colors().element_hover)
-                                                })
-                                            },
-                                        )
+                                        .map(|this| {
+                                            let colors = cx.theme().colors();
+                                            if floating {
+                                                this.when(
+                                                    is_context_menu_target && !is_active,
+                                                    |this| this.bg(colors.ghost_element_hover),
+                                                )
+                                            } else {
+                                                this.when_else(
+                                                    is_active,
+                                                    |this| this.bg(colors.element_selected),
+                                                    |this| {
+                                                        this.hover(|s| s.bg(colors.element_hover))
+                                                            .when(is_context_menu_target, |this| {
+                                                                this.bg(colors.element_hover)
+                                                            })
+                                                    },
+                                                )
+                                            }
+                                        })
                                         .child(
                                             h_flex()
                                                 .gap_1()
@@ -8494,7 +8523,16 @@ impl GitPanel {
                                                 cx,
                                             );
                                         })
-                                        .into_any_element()
+                                        .map(|this| {
+                                            let state = floating_panes_style::RowState {
+                                                selected: is_active,
+                                                focused: is_focused
+                                                    && is_panel_focused
+                                                    && show_focus_border,
+                                                inert: false,
+                                            };
+                                            floating_panes_style::floating_row(this, state, cx)
+                                        })
                                 })
                                 .collect()
                         }
@@ -8874,6 +8912,7 @@ impl GitPanel {
         let stage_intent = StageIntent::for_section(section);
         let toggle_state = stage_intent.checkbox_state(|| self.header_state(header.header));
         let is_collapsed = self.collapsed_sections.contains(&section);
+        let floating = floating_panes_style::is_enabled(cx);
 
         let all_conflicts_resolved = section == Section::Conflict
             && self.conflicted_count > 0
@@ -8899,9 +8938,11 @@ impl GitPanel {
             .gap_2()
             .justify_between()
             .cursor_pointer()
-            .hover(|style| style.bg(cx.theme().colors().ghost_element_hover))
-            .border_1()
-            .border_r_2()
+            .when(!floating, |this| {
+                this.hover(|style| style.bg(cx.theme().colors().ghost_element_hover))
+                    .border_1()
+                    .border_r_2()
+            })
             .child(
                 h_flex()
                     .flex_1()
@@ -8971,7 +9012,7 @@ impl GitPanel {
                 })
                 .ok();
             })
-            .into_any_element()
+            .map(|this| floating_panes_style::floating_row(this, Default::default(), cx))
     }
 
     fn render_empty_section(&self, section: Section) -> AnyElement {
@@ -9258,6 +9299,7 @@ impl GitPanel {
 
         let selected = self.selected_entry == Some(ix);
         let marked = self.row_is_marked(ix);
+        let floating = floating_panes_style::is_enabled(cx);
         let status_style = settings.status_style;
         let status = entry.status;
         let file_icon = if settings.file_icons {
@@ -9408,13 +9450,21 @@ impl GitPanel {
             .pl_2p5()
             .pr_1()
             .gap_1p5()
-            .border_1()
-            .border_r_2()
-            .when(selected && self.focus_handle.is_focused(window), |el| {
-                el.border_color(cx.theme().colors().panel_focused_border)
+            .map(|el| {
+                if floating {
+                    // Selection looks the same as in every other list, but
+                    // marked rows keep their tint.
+                    el.when(marked, |el| el.bg(base_bg))
+                } else {
+                    el.border_1()
+                        .border_r_2()
+                        .when(selected && self.focus_handle.is_focused(window), |el| {
+                            el.border_color(cx.theme().colors().panel_focused_border)
+                        })
+                        .bg(base_bg)
+                        .hover(|s| s.bg(hover_bg))
+                }
             })
-            .bg(base_bg)
-            .hover(|s| s.bg(hover_bg))
             .active(|s| s.bg(active_bg))
             .child(
                 h_flex()
@@ -9535,7 +9585,14 @@ impl GitPanel {
                     cx.stop_propagation();
                 },
             )
-            .into_any_element()
+            .map(|el| {
+                let state = floating_panes_style::RowState {
+                    selected: selected && !marked,
+                    focused: selected && self.focus_handle.is_focused(window),
+                    inert: false,
+                };
+                floating_panes_style::floating_row(el, state, cx)
+            })
     }
 
     fn render_directory_entry(
@@ -9549,6 +9606,7 @@ impl GitPanel {
     ) -> AnyElement {
         let selected = self.selected_entry == Some(ix);
         let marked = self.marked_directories.contains(&entry.key);
+        let floating = floating_panes_style::is_enabled(cx);
         let label_color = Color::Muted;
         let id: ElementId = ElementId::Name(format!("dir_{}_{}", entry.name, ix).into());
         let checkbox_id: ElementId =
@@ -9653,13 +9711,21 @@ impl GitPanel {
             .pr_1()
             .gap_1p5()
             .justify_between()
-            .border_1()
-            .border_r_2()
-            .when(selected && self.focus_handle.is_focused(window), |el| {
-                el.border_color(cx.theme().colors().panel_focused_border)
+            .map(|el| {
+                if floating {
+                    // Selection looks the same as in every other list, but
+                    // marked rows keep their tint.
+                    el.when(marked, |el| el.bg(base_bg))
+                } else {
+                    el.border_1()
+                        .border_r_2()
+                        .when(selected && self.focus_handle.is_focused(window), |el| {
+                            el.border_color(cx.theme().colors().panel_focused_border)
+                        })
+                        .bg(base_bg)
+                        .hover(|s| s.bg(hover_bg))
+                }
             })
-            .bg(base_bg)
-            .hover(|s| s.bg(hover_bg))
             .active(|s| s.bg(active_bg))
             .child(name_row)
             .when(show_checkbox, |this| {
@@ -9728,7 +9794,14 @@ impl GitPanel {
                     this.deploy_entry_context_menu(event.position, ix, window, cx);
                 }),
             )
-            .into_any_element()
+            .map(|el| {
+                let state = floating_panes_style::RowState {
+                    selected: selected && !marked,
+                    focused: selected && self.focus_handle.is_focused(window),
+                    inert: false,
+                };
+                floating_panes_style::floating_row(el, state, cx)
+            })
     }
 
     fn path_formatted(

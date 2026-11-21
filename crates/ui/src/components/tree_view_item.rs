@@ -148,6 +148,7 @@ impl RenderOnce for TreeViewItem {
         let root_item = self.root_item;
         let expanded = self.expanded;
         let selected = self.selected;
+        let floating = floating_panes_style::is_enabled(cx);
 
         h_flex()
             .id(self.id)
@@ -171,14 +172,16 @@ impl RenderOnce for TreeViewItem {
                     .pl_0p5()
                     .pr_1()
                     .gap_2()
-                    .rounded_sm()
                     .border_1()
                     .border_color(transparent_border)
                     .focus_visible(|s| s.border_color(focused_border))
-                    .when(self.selected, |this| {
-                        this.border_color(selected_border).bg(selected_bg)
+                    .when(!floating, |this| {
+                        this.rounded_sm()
+                            .when(self.selected, |this| {
+                                this.border_color(selected_border).bg(selected_bg)
+                            })
+                            .hover(|s| s.bg(cx.theme().colors().element_hover))
                     })
-                    .hover(|s| s.bg(cx.theme().colors().element_hover))
                     .map(|this| {
                         let label = self.label;
 
@@ -191,20 +194,24 @@ impl RenderOnce for TreeViewItem {
                                     .opened_icon(IconName::ChevronDown)
                                     .closed_icon(IconName::ChevronRight),
                             )
-                            .child(
-                                Label::new(label)
-                                    .when(!self.selected, |this| this.color(Color::Muted)),
-                            )
+                            .child(Label::new(label).color(
+                                if self.selected {
+                                    Color::Emphasized
+                                } else {
+                                    Color::Muted
+                                },
+                            ))
                         } else {
                             this.child(indentation_line).child(
                                 h_flex()
                                     .id("nested_inner_tree_view_item")
                                     .w_full()
                                     .flex_grow_1()
-                                    .child(
-                                        Label::new(label)
-                                            .when(!self.selected, |this| this.color(Color::Muted)),
-                                    ),
+                                    .child(Label::new(label).color(if self.selected {
+                                        Color::Emphasized
+                                    } else {
+                                        Color::Muted
+                                    })),
                             )
                         }
                     })
@@ -220,7 +227,15 @@ impl RenderOnce for TreeViewItem {
                             (on_mouse_down)(event, window, cx)
                         })
                     })
-                    .when_some(self.tooltip, |this, tooltip| this.tooltip(tooltip)),
+                    .when_some(self.tooltip, |this, tooltip| this.tooltip(tooltip))
+                    .map(|this| {
+                        let state = floating_panes_style::RowState {
+                            selected,
+                            focused: false,
+                            inert: self.disabled,
+                        };
+                        floating_panes_style::floating_row(this, state, cx)
+                    }),
             )
     }
 }

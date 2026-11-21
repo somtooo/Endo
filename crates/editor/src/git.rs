@@ -3059,11 +3059,16 @@ pub fn render_diff_hunk_controls(
         .border_x_1()
         .border_b_1()
         .border_color(cx.theme().colors().border_variant)
-        .rounded_b_lg()
         .bg(cx.theme().colors().editor_background)
         .gap_1()
         .block_mouse_except_scroll()
-        .shadow_md()
+        .map(|el| {
+            if floating_panes_style::is_enabled(cx) {
+                floating_panes_style::style_hanging_tab(el, cx)
+            } else {
+                el.rounded_b_lg().shadow_md()
+            }
+        })
         .when(show_stage_or_unstage, |el| {
             el.child(if status.has_secondary_hunk() {
                 Button::new(("stage", row as u64), "Stage")

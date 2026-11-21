@@ -79,6 +79,7 @@ pub fn init(themes_to_load: LoadThemes, cx: &mut App) {
         load_bundled_themes(&registry);
     }
 
+    floating_panes_style::set_enabled_source(|cx| ThemeSettings::get_global(cx).floating_panes, cx);
     let theme = configured_theme(cx);
     let icon_theme = configured_icon_theme(cx);
     GlobalTheme::update_theme(cx, theme);
@@ -100,6 +101,7 @@ pub fn init(themes_to_load: LoadThemes, cx: &mut App) {
         settings.experimental_theme_overrides.clone(),
         settings.theme_overrides.clone(),
     );
+    let mut prev_floating_panes = settings.floating_panes;
 
     cx.observe_global::<SettingsStore>(move |cx| {
         let settings = ThemeSettings::get_global(cx);
@@ -116,6 +118,7 @@ pub fn init(themes_to_load: LoadThemes, cx: &mut App) {
             settings.experimental_theme_overrides.clone(),
             settings.theme_overrides.clone(),
         );
+        let floating_panes = settings.floating_panes;
 
         if buffer_font_size_settings != prev_buffer_font_size_settings {
             prev_buffer_font_size_settings = buffer_font_size_settings;
@@ -147,9 +150,13 @@ pub fn init(themes_to_load: LoadThemes, cx: &mut App) {
             reset_markdown_preview_font_size(cx);
         }
 
-        if theme_name != prev_theme_name || theme_overrides != prev_theme_overrides {
+        if theme_name != prev_theme_name
+            || theme_overrides != prev_theme_overrides
+            || floating_panes != prev_floating_panes
+        {
             prev_theme_name = theme_name;
             prev_theme_overrides = theme_overrides;
+            prev_floating_panes = floating_panes;
             reload_theme(cx);
         }
 
@@ -179,7 +186,12 @@ fn configured_theme(cx: &mut App) -> Arc<Theme> {
                 .unwrap_or_else(|_| themes.get(DEFAULT_DARK_THEME).unwrap())
         }
     };
-    theme_settings.apply_theme_overrides(theme)
+    let theme = theme_settings.apply_theme_overrides(theme);
+    if floating_panes_style::is_enabled(cx) {
+        floating_panes_style::lift_ink(theme)
+    } else {
+        theme
+    }
 }
 
 fn configured_icon_theme(cx: &mut App) -> Arc<theme::IconTheme> {

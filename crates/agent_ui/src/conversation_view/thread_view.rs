@@ -1260,6 +1260,11 @@ impl ThreadView {
             });
             let version = Self::title_editor_version(editor.read(cx), cx);
             subscriptions.push(cx.subscribe_in(&editor, window, Self::handle_title_editor_event));
+            Self::apply_title_color(&editor, cx);
+            // Turning floating panes on or off reloads the theme too.
+            subscriptions.push(cx.observe_global::<theme::GlobalTheme>(|this, cx| {
+                Self::apply_title_color(&this.title_editor, cx);
+            }));
             (editor, version)
         };
 
@@ -4411,6 +4416,7 @@ impl ThreadView {
                             cx,
                         );
 
+                        let floating = floating_panes_style::is_enabled(cx);
                         let element = h_flex()
                             .group("edited-code")
                             .id(("file-container", index))
@@ -4420,7 +4426,7 @@ impl ThreadView {
                             .gap_2()
                             .justify_between()
                             .bg(editor_bg_color)
-                            .when(index < changed_buffers.len() - 1, |parent| {
+                            .when(!floating && index < changed_buffers.len() - 1, |parent| {
                                 parent.border_color(cx.theme().colors().border).border_b_1()
                             })
                             .child(
@@ -4429,7 +4435,6 @@ impl ThreadView {
                                     .cursor_pointer()
                                     .pr_0p5()
                                     .gap_0p5()
-                                    .rounded_xs()
                                     .child(file_icon)
                                     .children(file_name)
                                     .children(file_path)
@@ -4441,7 +4446,17 @@ impl ThreadView {
                                         )
                                         .label_size(LabelSize::XSmall),
                                     )
-                                    .hover(|s| s.bg(cx.theme().colors().element_hover))
+                                    .map(|this| {
+                                        let colors = cx.theme().colors();
+                                        if floating {
+                                            this.rounded(
+                                                floating_panes_style::CONTROL_CORNER_RADIUS,
+                                            )
+                                            .hover(|s| s.bg(colors.ghost_element_hover))
+                                        } else {
+                                            this.rounded_xs().hover(|s| s.bg(colors.element_hover))
+                                        }
+                                    })
                                     .tooltip({
                                         move |_, cx| {
                                             Tooltip::with_meta(
@@ -4460,8 +4475,13 @@ impl ThreadView {
                                     }),
                             )
                             .child(buttons);
-
-                        Some(element)
+                        // While panes float, each file is a rounded row instead
+                        // of a strip between two lines.
+                        Some(floating_panes_style::floating_row(
+                            element,
+                            Default::default(),
+                            cx,
+                        ))
                     },
                 )),
             )
@@ -5779,6 +5799,9 @@ impl ThreadView {
         let max_content_width = AgentSettings::get_global(cx).max_content_width;
         let has_messages = self.has_visible_conversation(cx);
         let fills_container = !has_messages || editor_expanded;
+        // Below a conversation, the composer is a raised block in the floating
+        // surface that holds the thread instead of a strip across its bottom.
+        let raised = floating_panes_style::is_enabled(cx) && !fills_container;
         let composer_is_read_only = self.message_editor.read(cx).editor().read(cx).read_only(cx);
         let discard_draft_button = composer_is_read_only.then(|| {
             div()
@@ -5798,14 +5821,20 @@ impl ThreadView {
         });
 
         h_flex()
-            .py_2()
-            .bg(editor_bg_color)
+            .map(|this| {
+                if raised {
+                    this.px(floating_panes_style::BLOCK_INSET)
+                        .pb(floating_panes_style::BLOCK_INSET)
+                } else {
+                    this.py_2().bg(editor_bg_color)
+                }
+            })
             .justify_center()
             .on_action(cx.listener(Self::handle_message_editor_move_up))
             .map(|this| {
                 if has_messages {
                     this.on_action(cx.listener(Self::expand_message_editor))
-                        .border_t_1()
+                        .when(!raised, |this| this.border_t_1())
                         .border_color(cx.theme().colors().border)
                         .when(editor_expanded, |this| this.h(vh(0.8, window)))
                 } else {
@@ -5819,6 +5848,24 @@ impl ThreadView {
                     .min_w_0()
                     .when(fills_container, |this| this.h_full())
                     .px_2()
+                    .when(raised, |this| {
+                        // Only the composer that is being typed in is marked,
+                        // so that one place has the focus.
+                        let composer_focused = self
+                            .message_editor
+                            .focus_handle(cx)
+                            .contains_focused(window, cx);
+                        let focus = if composer_focused {
+                            floating_panes_style::Focus::Focused
+                        } else {
+                            floating_panes_style::Focus::Unfocused
+                        };
+                        floating_panes_style::style_raised_block(
+                            this.py_1p5().bg(editor_bg_color),
+                            focus,
+                            cx,
+                        )
+                    })
                     .flex_shrink_1()
                     .flex_grow_0()
                     .justify_between()
@@ -7903,6 +7950,9 @@ impl ThreadView {
                     })
                     .pb_3()
                     .px_2()
+                    .when(floating_panes_style::is_enabled(cx), |this| {
+                        this.px(floating_panes_style::BLOCK_INSET)
+                    })
                     .gap_1p5()
                     .w_full()
                     .child(
@@ -14608,6 +14658,21 @@ impl ThreadView {
         thread.update(cx, |thread, cx| {
             thread.set_thinking_effort(Some(next_effort.clone()), cx);
             thread.save_model_options(cx, move |model| model.effort = Some(next_effort.clone()));
+        });
+    }
+}
+
+impl ThreadView {
+    /// Gives the thread title the emphasized text color while panes float.
+    fn apply_title_color(title_editor: &Entity<Editor>, cx: &mut App) {
+        let color = floating_panes_style::is_enabled(cx)
+            .then(|| floating_panes_style::emphasized_text_color(cx));
+        title_editor.update(cx, |editor, cx| {
+            editor.set_text_style_refinement(gpui::TextStyleRefinement {
+                color,
+                ..Default::default()
+            });
+            cx.notify();
         });
     }
 }

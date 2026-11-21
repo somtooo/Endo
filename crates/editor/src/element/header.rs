@@ -728,7 +728,6 @@ pub(crate) fn render_buffer_header(
                 .flex_basis(Length::Definite(DefiniteLength::Fraction(0.667)))
                 .pl_1()
                 .pr_2()
-                .rounded_sm()
                 .gap_1p5()
                 .border_1()
                 .map(|border| {
@@ -740,7 +739,20 @@ pub(crate) fn render_buffer_header(
                         };
                     border.border_color(border_color)
                 })
-                .when(is_sticky && opaque_window, |s| s.shadow_md())
+                .map(|s| {
+                    // Nests inside the floating card: its radius plus the
+                    // header's padding is the card's radius.
+                    if floating_panes_style::is_enabled(cx) {
+                        if is_sticky {
+                            floating_panes_style::style_sticky_header(s, cx)
+                        } else {
+                            s.rounded(floating_panes_style::BLOCK_CORNER_RADIUS)
+                        }
+                    } else {
+                        s.rounded_sm()
+                            .when(is_sticky && opaque_window, |s| s.shadow_md())
+                    }
+                })
                 .when(show_header_background, |s| {
                     s.bg(colors.editor_subheader_background)
                 })

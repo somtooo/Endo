@@ -230,9 +230,21 @@ impl ParentElement for LabelLike {
     }
 }
 
+impl LabelLike {
+    /// The label's color, where default text inside a selected row is
+    /// [`Color::Emphasized`].
+    pub(crate) fn resolved_color(&self, cx: &App) -> Color {
+        if self.color == Color::Default && crate::is_inside_selected_row(cx) {
+            Color::Emphasized
+        } else {
+            self.color
+        }
+    }
+}
+
 impl RenderOnce for LabelLike {
     fn render(self, _window: &mut Window, cx: &mut App) -> impl IntoElement {
-        let mut color = self.color.color(cx);
+        let mut color = self.resolved_color(cx).color(cx);
         if let Some(alpha) = self.alpha {
             color.fade_out(1.0 - alpha);
         }

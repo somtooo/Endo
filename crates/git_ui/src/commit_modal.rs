@@ -649,9 +649,11 @@ impl Render for CommitModal {
             .flex_none()
             .relative()
             .bg(cx.theme().colors().elevated_surface_background)
-            .rounded(px(border_radius))
-            .border_1()
-            .border_color(cx.theme().colors().border)
+            .when(!floating_panes_style::is_enabled(cx), |this| {
+                this.rounded(px(border_radius))
+                    .border_1()
+                    .border_color(cx.theme().colors().border)
+            })
             .child(
                 v_flex()
                     .id("editor-container")

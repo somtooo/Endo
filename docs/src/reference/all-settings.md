@@ -64,9 +64,19 @@ Non-negative `float` values
 
 ## Zoomed Padding {#zoomed-padding}
 
-- Description: Add padding around zoomed center panes and along the inner edge of zoomed dock panels.
+- Description: Add padding around zoomed center panes and along the inner edge of zoomed dock panels. This applies only while `floating_panes` is off. While panes float, a zoomed item is a floating card with the usual gap around it.
 - Setting: `zoomed_padding`
 - Default: `true`
+
+**Options**
+
+`boolean` values
+
+## Floating Panes {#floating-panes}
+
+- Description: Render the docks and the editor area as separate floating surfaces with rounded corners, a gap between them, and a soft shadow. The `workspace: toggle floating panes` command turns it on and off.
+- Setting: `floating_panes`
+- Default: `false`
 
 **Options**
 

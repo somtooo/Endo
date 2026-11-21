@@ -141,6 +141,36 @@ impl RenderOnce for Tab {
             }
         };
 
+        // While panes float, a tab is a rounded pill inside the tab bar instead
+        // of a tab that is attached to the content below it.
+        if floating_panes_style::is_enabled(cx) {
+            // Half of the space between two pills. The tab bar adds the same
+            // inside its edges, so pills are as far from the edges of the bar
+            // as from each other.
+            let half_gap = floating_panes_style::PILL_GAP / 2.;
+            return self
+                .div
+                .h(Tab::container_height(cx))
+                .flex()
+                .items_center()
+                .px(half_gap)
+                .cursor_pointer()
+                .child(
+                    floating_panes_style::style_pill(
+                        h_flex().group("").relative(),
+                        self.selected,
+                        Tab::container_height(cx),
+                        cx,
+                    )
+                    .px(DynamicSpacing::Base06.px(cx))
+                    .gap(DynamicSpacing::Base04.rems(cx))
+                    .text_color(text_color)
+                    .child(start_slot)
+                    .children(self.children)
+                    .child(end_slot),
+                );
+        }
+
         self.div
             .h(Tab::container_height(cx))
             .bg(tab_bg)

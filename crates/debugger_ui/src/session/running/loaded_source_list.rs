@@ -43,12 +43,15 @@ impl LoadedSourceList {
             return Empty.into_any();
         };
 
+        let floating = floating_panes_style::is_enabled(cx);
         v_flex()
-            .rounded_md()
             .w_full()
             .group("")
             .p_1()
-            .hover(|s| s.bg(cx.theme().colors().element_hover))
+            .when(!floating, |this| {
+                this.rounded_md()
+                    .hover(|s| s.bg(cx.theme().colors().element_hover))
+            })
             .child(
                 h_flex()
                     .gap_0p5()
@@ -61,7 +64,7 @@ impl LoadedSourceList {
                     .text_color(cx.theme().colors().text_muted)
                     .when_some(source.path, |this, path| this.child(path)),
             )
-            .into_any()
+            .map(|row| floating_panes_style::floating_row(row, Default::default(), cx))
     }
 }
 

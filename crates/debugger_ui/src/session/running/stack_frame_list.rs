@@ -598,16 +598,21 @@ impl StackFrameList {
                     | dap::StackFramePresentationHint::Deemphasize
             )
         );
+        let floating = floating_panes_style::is_enabled(cx);
         h_flex()
-            .rounded_md()
             .justify_between()
             .w_full()
             .group("")
             .id(("stack-frame", stack_frame.id))
             .p_1()
-            .when(is_selected_frame, |this| {
-                this.bg(cx.theme().colors().element_hover)
+            .when(!floating, |this| {
+                this.rounded_md()
+                    .when(is_selected_frame, |this| {
+                        this.bg(cx.theme().colors().element_hover)
+                    })
+                    .hover(|style| style.bg(cx.theme().colors().element_hover).cursor_pointer())
             })
+            .when(floating, |this| this.cursor_pointer())
             .on_any_mouse_down(|_, _, cx| {
                 cx.stop_propagation();
             })
@@ -615,7 +620,6 @@ impl StackFrameList {
                 this.selected_ix = Some(ix);
                 this.activate_selected_entry(window, cx);
             }))
-            .hover(|style| style.bg(cx.theme().colors().element_hover).cursor_pointer())
             .overflow_x_scroll()
             .child(
                 v_flex()
@@ -666,7 +670,13 @@ impl StackFrameList {
                     )
                 },
             )
-            .into_any()
+            .map(|row| {
+                let state = floating_panes_style::RowState {
+                    selected: is_selected_frame,
+                    ..Default::default()
+                };
+                floating_panes_style::floating_row(row, state, cx)
+            })
     }
 
     pub(crate) fn expand_collapsed_entry(&mut self, ix: usize, cx: &mut Context<Self>) {
@@ -701,16 +711,21 @@ impl StackFrameList {
         let first_stack_frame = &stack_frames[0];
         let is_selected = Some(ix) == self.selected_ix;
 
+        let floating = floating_panes_style::is_enabled(cx);
         h_flex()
-            .rounded_md()
             .justify_between()
             .w_full()
             .group("")
             .id(("stack-frame", first_stack_frame.id))
             .p_1()
-            .when(is_selected, |this| {
-                this.bg(cx.theme().colors().element_hover)
+            .when(!floating, |this| {
+                this.rounded_md()
+                    .when(is_selected, |this| {
+                        this.bg(cx.theme().colors().element_hover)
+                    })
+                    .hover(|style| style.bg(cx.theme().colors().element_hover).cursor_pointer())
             })
+            .when(floating, |this| this.cursor_pointer())
             .on_any_mouse_down(|_, _, cx| {
                 cx.stop_propagation();
             })
@@ -718,7 +733,6 @@ impl StackFrameList {
                 this.selected_ix = Some(ix);
                 this.activate_selected_entry(window, cx);
             }))
-            .hover(|style| style.bg(cx.theme().colors().element_hover).cursor_pointer())
             .child(
                 v_flex()
                     .text_ui_sm(cx)
@@ -734,7 +748,13 @@ impl StackFrameList {
                             .map_or(String::new(), |origin| format!(": {}", origin))
                     )),
             )
-            .into_any()
+            .map(|row| {
+                let state = floating_panes_style::RowState {
+                    selected: is_selected,
+                    ..Default::default()
+                };
+                floating_panes_style::floating_row(row, state, cx)
+            })
     }
 
     fn render_entry(&self, ix: usize, cx: &mut Context<Self>) -> AnyElement {

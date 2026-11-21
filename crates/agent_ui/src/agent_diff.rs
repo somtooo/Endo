@@ -809,11 +809,17 @@ fn render_diff_hunk_controls(
         .border_x_1()
         .border_b_1()
         .border_color(cx.theme().colors().border)
-        .rounded_b_md()
         .bg(cx.theme().colors().editor_background)
         .gap_1()
         .block_mouse_except_scroll()
-        .when(opaque_window, |this| this.shadow_md())
+        .map(|this| {
+            if floating_panes_style::is_enabled(cx) {
+                floating_panes_style::style_hanging_tab(this, cx)
+            } else {
+                this.rounded_b_md()
+                    .when(opaque_window, |this| this.shadow_md())
+            }
+        })
         .children(vec![
             Button::new(("reject", row as u64), "Reject")
                 .disabled(is_created_file)

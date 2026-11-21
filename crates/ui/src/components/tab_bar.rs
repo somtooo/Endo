@@ -91,6 +91,9 @@ impl ParentElement for TabBar {
 
 impl RenderOnce for TabBar {
     fn render(self, _: &mut Window, cx: &mut App) -> impl IntoElement {
+        // While panes float, tabs are pills that are not attached to the
+        // content below the bar, so the bar drops the borders that would.
+        let pills = floating_panes_style::is_enabled(cx);
         div()
             .id(self.id)
             .group("tab_bar")
@@ -98,15 +101,18 @@ impl RenderOnce for TabBar {
             .flex_none()
             .w_full()
             .h(Tab::container_height(cx))
-            .bg(cx.theme().colors().tab_bar_background)
+            // Pills sit directly on the surface that holds the bar. A band of
+            // its own would read as a second frame inside that surface.
+            .when(!pills, |this| {
+                this.bg(cx.theme().colors().tab_bar_background)
+            })
             .when(!self.start_children.is_empty(), |this| {
                 this.child(
                     h_flex()
                         .flex_none()
                         .gap(DynamicSpacing::Base04.rems(cx))
                         .px(DynamicSpacing::Base06.rems(cx))
-                        .border_b_1()
-                        .border_r_1()
+                        .when(!pills, |this| this.border_b_1().border_r_1())
                         .border_color(cx.theme().colors().border)
                         .children(self.start_children),
                 )
@@ -117,20 +123,23 @@ impl RenderOnce for TabBar {
                     .flex_1()
                     .h_full()
                     .overflow_x_hidden()
-                    .child(
-                        div()
-                            .absolute()
-                            .top_0()
-                            .left_0()
-                            .size_full()
-                            .border_b_1()
-                            .border_color(cx.theme().colors().border),
-                    )
+                    .when(!pills, |this| {
+                        this.child(
+                            div()
+                                .absolute()
+                                .top_0()
+                                .left_0()
+                                .size_full()
+                                .border_b_1()
+                                .border_color(cx.theme().colors().border),
+                        )
+                    })
                     .child(
                         h_flex()
                             .id("tabs")
                             .flex_grow_1()
                             .overflow_x_scroll()
+                            .when(pills, |this| this.px(floating_panes_style::PILL_GAP / 2.))
                             .when_some(self.scroll_handle, |cx, scroll_handle| {
                                 cx.track_scroll(&scroll_handle)
                             })
@@ -144,8 +153,7 @@ impl RenderOnce for TabBar {
                         .gap(DynamicSpacing::Base04.rems(cx))
                         .px(DynamicSpacing::Base06.rems(cx))
                         .border_color(cx.theme().colors().border)
-                        .border_b_1()
-                        .border_l_1()
+                        .when(!pills, |this| this.border_b_1().border_l_1())
                         .children(self.end_children),
                 )
             })
