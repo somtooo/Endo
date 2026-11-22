@@ -420,6 +420,10 @@ actions!(
         ToggleAllDocks,
         /// Turns floating panes on or off.
         ToggleFloatingPanes,
+        /// Shows or hides the status bar in every window.
+        ToggleStatusBar,
+        /// Shows or hides the title bar in every window.
+        ToggleTitleBar,
         /// Closes the current window.
         CloseWindow,
         /// Closes the current project.
@@ -8489,6 +8493,8 @@ impl Workspace {
             .on_action(cx.listener(Self::toggle_edit_predictions_all_files))
             .on_action(cx.listener(Self::toggle_theme_mode))
             .on_action(cx.listener(Self::toggle_floating_panes))
+            .on_action(cx.listener(Self::toggle_status_bar))
+            .on_action(cx.listener(Self::toggle_title_bar))
             .on_action(cx.listener(|workspace, _: &Unfollow, window, cx| {
                 let pane = workspace.active_pane().clone();
                 workspace.unfollow_in_pane(&pane, window, cx);
@@ -9478,6 +9484,45 @@ impl Workspace {
         let floating = floating_panes_style::is_enabled(cx);
         settings::update_settings_file(fs, cx, move |settings, _cx| {
             settings.workspace.floating_panes = Some(!floating);
+        });
+    }
+
+    fn toggle_status_bar(
+        &mut self,
+        _: &ToggleStatusBar,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let fs = self.project().read(cx).fs().clone();
+        let show = StatusBarSettings::get_global(cx).show;
+        settings::update_settings_file(fs, cx, move |settings, _cx| {
+            settings.status_bar.get_or_insert_default().show = Some(!show);
+        });
+    }
+
+    fn toggle_title_bar(
+        &mut self,
+        _: &ToggleTitleBar,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let fs = self.project().read(cx).fs().clone();
+        // `TitleBarSettings` lives in a crate that depends on this one, so the
+        // effective value is read from the merged settings. A title bar that
+        // only hides in full screen counts as shown.
+        let shown = cx
+            .global::<SettingsStore>()
+            .merged_settings()
+            .title_bar
+            .as_ref()
+            .and_then(|title_bar| title_bar.show)
+            != Some(settings::TitleBarVisibility::Never);
+        settings::update_settings_file(fs, cx, move |settings, _cx| {
+            settings.title_bar.get_or_insert_default().show = Some(if shown {
+                settings::TitleBarVisibility::Never
+            } else {
+                settings::TitleBarVisibility::Always
+            });
         });
     }
 
@@ -20431,6 +20476,51 @@ mod tests {
         cx.executor().advance_clock(Duration::from_millis(200));
         cx.run_until_parked();
         assert_eq!(read_setting().await, serde_json::json!(false));
+    }
+
+    #[gpui::test]
+    async fn test_toggle_status_bar_and_title_bar_flip_their_settings(cx: &mut TestAppContext) {
+        init_test(cx);
+
+        let fs = FakeFs::new(cx.executor());
+        let settings_fs: Arc<dyn fs::Fs> = fs.clone();
+        let project = Project::test(fs.clone(), [], cx).await;
+        let (workspace, cx) =
+            cx.add_window_view(|window, cx| Workspace::test_new(project.clone(), window, cx));
+
+        let read_settings = async || {
+            let settings_text = SettingsStore::load_settings(&settings_fs).await.unwrap();
+            settings::parse_json_with_comments::<serde_json::Value>(&settings_text).unwrap()
+        };
+
+        // Each toggle rewrites the settings file, so they run one at a time,
+        // the way a person would run them.
+        workspace.update_in(cx, |workspace, window, cx| {
+            workspace.toggle_status_bar(&ToggleStatusBar, window, cx);
+        });
+        cx.executor().advance_clock(Duration::from_millis(200));
+        cx.run_until_parked();
+        workspace.update_in(cx, |workspace, window, cx| {
+            workspace.toggle_title_bar(&ToggleTitleBar, window, cx);
+        });
+        cx.executor().advance_clock(Duration::from_millis(200));
+        cx.run_until_parked();
+        let settings = read_settings().await;
+        assert_eq!(
+            settings["status_bar"]["experimental.show"],
+            serde_json::json!(false)
+        );
+        assert_eq!(settings["title_bar"]["show"], serde_json::json!("never"));
+
+        workspace.update_in(cx, |workspace, window, cx| {
+            workspace.toggle_title_bar(&ToggleTitleBar, window, cx);
+        });
+        cx.executor().advance_clock(Duration::from_millis(200));
+        cx.run_until_parked();
+        assert_eq!(
+            read_settings().await["title_bar"]["show"],
+            serde_json::json!("always")
+        );
     }
 
     #[gpui::test]
