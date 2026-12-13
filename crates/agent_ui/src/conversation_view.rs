@@ -6208,6 +6208,52 @@ pub(crate) mod tests {
     }
 
     #[gpui::test]
+    async fn generating_indicator_tracks_batched_status_and_message(cx: &mut TestAppContext) {
+        init_test(cx);
+        let connection = StubAgentConnection::new().with_receipt_submissions(true);
+        let (conversation, cx) =
+            setup_conversation_view(StubAgentServer::new(connection), cx).await;
+        add_to_workspace(conversation.clone(), cx);
+        let view = active_thread(&conversation, cx);
+        let thread = view.read_with(cx, |view, _| view.thread.clone());
+        let running = |thread: &mut AcpThread, cx: &mut Context<AcpThread>| {
+            thread
+                .update_session_state(
+                    acp_v2::StateUpdate::Running(acp_v2::RunningStateUpdate::new()),
+                    cx,
+                )
+                .expect("running");
+        };
+        thread.update(cx, running);
+        cx.run_until_parked();
+        thread.update(cx, |thread, cx| {
+            thread
+                .update_session_state(
+                    acp_v2::StateUpdate::Unknown(acp_v2::UnknownStateUpdate::new()),
+                    cx,
+                )
+                .expect("unknown");
+            thread
+                .upsert_user_message(
+                    acp_v2::UserMessage::new("echo").content(vec!["hello".into()]),
+                    cx,
+                )
+                .expect("echo");
+        });
+        cx.run_until_parked();
+        view.read_with(cx, |view, cx| {
+            assert!(!view.generating_indicator_in_list);
+            assert_thread_list_item_count_matches_entries(view, cx);
+        });
+        thread.update(cx, running);
+        cx.run_until_parked();
+        view.read_with(cx, |view, cx| {
+            assert!(view.generating_indicator_in_list);
+            assert_thread_list_item_count_matches_entries(view, cx);
+        });
+    }
+
+    #[gpui::test]
     async fn test_unknown_activity_hides_generating_without_ending_the_turn(
         cx: &mut TestAppContext,
     ) {
