@@ -23,13 +23,13 @@ use fs::Fs;
 use futures::{FutureExt, future::Shared};
 use gpui::{AppContext as _, Entity, Global, Subscription, Task, TaskExt};
 pub use project::WorktreePaths;
-use project::{AgentId, delta_checkout_short_name, linked_worktree_short_name};
+use project::{AgentId, ProjectGroupKey, delta_checkout_short_name, linked_worktree_short_name};
 use remote::RemoteConnectionOptions;
 use ui::{App, Context, SharedString, ThreadItemWorktreeInfo, WorktreeKind};
 use util::{ResultExt as _, paths::PathStyle};
 use workspace::{PathList, SerializedWorkspaceLocation, WorkspaceDb};
 
-use crate::agent_ui_hooks::find_agent_ui_hooks;
+use crate::agent_ui_hooks::session_folders_outside_project;
 use crate::{DEFAULT_THREAD_TITLE, agent_connection_store::AgentConnectedState};
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, serde::Serialize, serde::Deserialize)]
@@ -559,6 +559,7 @@ pub struct ThreadMetadataStore {
     /// Sessions a backend reports as running while no panel has them loaded,
     /// so the sidebar can show them as running too.
     externally_running: HashSet<acp::SessionId>,
+    recent_moves: std::collections::VecDeque<SessionMoved>,
     _db_operations_task: Task<()>,
 }
 
@@ -781,6 +782,35 @@ impl ThreadMetadataStore {
     pub fn save(&mut self, metadata: ThreadMetadata, cx: &mut Context<Self>) {
         self.save_internal(metadata);
         cx.notify();
+    }
+
+    // History can finish before the sidebar subscribes or restores its groups.
+    pub fn recent_session_moves(&self) -> impl Iterator<Item = &SessionMoved> {
+        self.recent_moves.iter()
+    }
+
+    pub fn save_session(&mut self, metadata: ThreadMetadata, cx: &mut Context<Self>) {
+        if !metadata.archived
+            && metadata.session_id.is_some()
+            && let Some(previous) = self.entry(metadata.thread_id)
+            && previous.folder_paths() != metadata.folder_paths()
+        {
+            let event = SessionMoved {
+                previous_folders: previous.folder_paths().clone(),
+                from: ProjectGroupKey::from_worktree_paths(
+                    &previous.worktree_paths,
+                    previous.remote_connection.clone(),
+                ),
+                thread_id: metadata.thread_id,
+            };
+            // Keep at most one startup history listing's worth of moves.
+            if self.recent_moves.len() == 2000 {
+                self.recent_moves.pop_front();
+            }
+            self.recent_moves.push_back(event.clone());
+            cx.emit(event);
+        }
+        self.save(metadata, cx);
     }
 
     pub fn edit_title(
@@ -1109,6 +1139,8 @@ impl ThreadMetadataStore {
         archive_job: Option<(Task<()>, async_channel::Sender<()>)>,
         cx: &mut Context<Self>,
     ) {
+        self.recent_moves
+            .retain(|event| event.thread_id != thread_id);
         self.update_archived(thread_id, true, cx);
 
         if let Some(job) = archive_job {
@@ -1378,6 +1410,8 @@ impl ThreadMetadataStore {
     }
 
     pub fn delete(&mut self, thread_id: ThreadId, cx: &mut Context<Self>) {
+        self.recent_moves
+            .retain(|event| event.thread_id != thread_id);
         if let Some(thread) = self.threads.get(&thread_id) {
             if let Some(sid) = &thread.session_id {
                 self.threads_by_session.remove(sid);
@@ -1490,6 +1524,7 @@ impl ThreadMetadataStore {
             title_writes: HashMap::default(),
             in_flight_archives: HashMap::default(),
             externally_running: HashSet::default(),
+            recent_moves: Default::default(),
             _db_operations_task,
         };
         let _ = this.reload(cx);
@@ -1553,39 +1588,33 @@ impl ThreadMetadataStore {
         // project as part of the archive flow, so re-evaluating
         // these from the current project state would yield
         // empty/incorrect results.
-        let (worktree_paths, remote_connection) =
-            if let Some(existing) = existing_thread.filter(|t| t.archived) {
-                (
-                    existing.worktree_paths.clone(),
-                    existing.remote_connection.clone(),
-                )
-            } else {
-                let project = thread_ref.project().read(cx);
-                let mut worktree_paths = project.worktree_paths(cx);
-                // The session may have moved out of the project it's open in.
-                // A session in one of the project's folders, or below one,
-                // keeps the project's folders.
-                if let Some(folders) = find_agent_ui_hooks(&thread_ref.connection().agent_id(), cx)
-                    .and_then(|hooks| {
-                        hooks.session_folders(thread_ref.connection(), thread_ref.session_id(), cx)
-                    })
-                    && !folders.paths().iter().all(|folder| {
-                        worktree_paths
-                            .folder_path_list()
+        let (worktree_paths, remote_connection) = if let Some(existing) =
+            existing_thread.filter(|t| t.archived)
+        {
+            (
+                existing.worktree_paths.clone(),
+                existing.remote_connection.clone(),
+            )
+        } else {
+            let project = thread_ref.project().read(cx);
+            let mut worktree_paths = project.worktree_paths(cx);
+            if let Some(folders) =
+                session_folders_outside_project(thread_ref, worktree_paths.folder_path_list(), cx)
+            {
+                worktree_paths = existing_thread
+                    .filter(|thread| {
+                        folders
                             .paths()
                             .iter()
-                            .any(|project_folder| folder.starts_with(project_folder))
+                            .all(|path| thread.references_folder_path(path))
                     })
-                {
-                    worktree_paths = existing_thread
-                        .map(|thread| thread.worktree_paths.clone())
-                        .filter(|paths| paths.folder_path_list() == &folders)
-                        .unwrap_or_else(|| WorktreePaths::from_folder_paths(&folders));
-                }
-                let remote_connection = project.remote_connection_options(cx).cloned();
+                    .map(|thread| thread.worktree_paths.clone())
+                    .unwrap_or_else(|| WorktreePaths::from_folder_paths(&folders));
+            }
+            let remote_connection = project.remote_connection_options(cx).cloned();
 
-                (worktree_paths, remote_connection)
-            };
+            (worktree_paths, remote_connection)
+        };
 
         // Threads without a folder path (e.g. started in an empty
         // window) are archived by default so they don't get lost,
@@ -1617,11 +1646,26 @@ impl ThreadMetadataStore {
             archived,
         };
 
-        self.save(metadata, cx);
+        if crate::agent_ui_hooks::find_agent_ui_hooks(&metadata.agent_id, cx)
+            .is_some_and(|hooks| hooks.supports_session_moves())
+        {
+            self.save_session(metadata, cx);
+        } else {
+            self.save(metadata, cx);
+        }
     }
 }
 
 impl Global for ThreadMetadataStore {}
+
+#[derive(Clone)]
+pub struct SessionMoved {
+    pub previous_folders: PathList,
+    pub from: ProjectGroupKey,
+    pub thread_id: ThreadId,
+}
+
+impl gpui::EventEmitter<SessionMoved> for ThreadMetadataStore {}
 
 #[derive(Clone, Debug)]
 pub enum ThreadMetadataStoreEvent {
@@ -4464,6 +4508,10 @@ mod tests {
     struct SessionFoldersHooks(Rc<std::cell::RefCell<PathList>>);
 
     impl crate::agent_ui_hooks::AgentUiHooks for SessionFoldersHooks {
+        fn supports_session_moves(&self) -> bool {
+            true
+        }
+
         fn session_folders(
             &self,
             _connection: &Rc<dyn acp_thread::AgentConnection>,
@@ -4485,7 +4533,7 @@ mod tests {
         let agent_id = AgentId::new("session-folders-agent");
         let connection = StubAgentConnection::new().with_agent_id(agent_id.clone());
         let session_folders = Rc::new(std::cell::RefCell::new(PathList::new(&[Path::new(
-            "/project/sub",
+            "/project",
         )])));
         cx.update(|cx| {
             crate::agent_ui_hooks::register_agent_ui_hooks(
@@ -4495,7 +4543,7 @@ mod tests {
             );
         });
 
-        let (panel, mut vcx) = setup_panel_with_project(project, cx);
+        let (panel, mut vcx) = setup_panel_with_project(project.clone(), cx);
         crate::test_support::open_thread_with_connection(&panel, connection, &mut vcx);
         let thread = panel.read_with(&vcx, |panel, cx| panel.active_agent_thread(cx).unwrap());
         let thread_id = crate::test_support::active_thread_id(&panel, &vcx);
@@ -4510,20 +4558,51 @@ mod tests {
             })
         };
 
-        // A session below one of the project's folders keeps the project's.
         thread.update_in(&mut vcx, |thread, _window, cx| {
             thread.push_user_content_block(None, "Hello".into(), cx);
         });
         vcx.run_until_parked();
         assert_eq!(saved_folders(cx), PathList::new(&[Path::new("/project")]));
 
-        // A session that moved out of the project takes its own folders.
-        *session_folders.borrow_mut() = PathList::new(&[Path::new("/elsewhere")]);
-        thread.update_in(&mut vcx, |thread, _window, cx| {
-            thread.set_title("Moved".into(), cx).detach();
+        for destination in ["/project/sub", "/elsewhere", "/project"] {
+            *session_folders.borrow_mut() = PathList::new(&[destination]);
+            thread.update_in(&mut vcx, |thread, _window, cx| {
+                thread.set_title(destination.into(), cx).detach();
+            });
+            vcx.run_until_parked();
+            assert_eq!(saved_folders(cx), PathList::new(&[destination]));
+        }
+        *session_folders.borrow_mut() = PathList::new(&["/project/sub"]);
+        thread.update_in(&mut vcx, |thread, _, cx| {
+            thread.set_title("Moved again".into(), cx).detach();
         });
         vcx.run_until_parked();
-        assert_eq!(saved_folders(cx), PathList::new(&[Path::new("/elsewhere")]));
+        project
+            .update(cx, |project, cx| {
+                project.find_or_create_worktree("/another", true, cx)
+            })
+            .await
+            .expect("add another root to the old workspace");
+        vcx.run_until_parked();
+        assert_eq!(saved_folders(cx), PathList::new(&["/project/sub"]));
+
+        let destination = PathList::new(&["/project/sub", "/second-root"]);
+        cx.update(|cx| {
+            ThreadMetadataStore::global(cx).update(cx, |store, cx| {
+                store.update_worktree_paths(
+                    &[thread_id],
+                    WorktreePaths::from_folder_paths(&destination),
+                    cx,
+                );
+            });
+        });
+        thread.update_in(&mut vcx, |thread, _, cx| {
+            thread
+                .set_title("Saved from the old panel".into(), cx)
+                .detach();
+        });
+        vcx.run_until_parked();
+        assert_eq!(saved_folders(cx), destination);
     }
 
     /// Regression test: archiving a thread created in a git worktree must

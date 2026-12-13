@@ -102,6 +102,10 @@ fn open_agent_connection(
 struct OpenCodeUiHooks;
 
 impl AgentUiHooks for OpenCodeUiHooks {
+    fn supports_session_moves(&self) -> bool {
+        true
+    }
+
     fn skills(
         &self,
         connection: &Rc<dyn AgentConnection>,

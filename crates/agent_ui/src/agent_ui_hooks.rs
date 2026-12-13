@@ -85,6 +85,11 @@ pub trait AgentUiHooks {
         None
     }
 
+    /// Available even while a restored session is waiting for its connection.
+    fn supports_session_moves(&self) -> bool {
+        false
+    }
+
     /// Gives the folders a session works in, for agents whose sessions can
     /// move to another folder than the project the thread is open in.
     fn session_folders(
@@ -149,6 +154,24 @@ pub fn register_agent_ui_hooks(agent_id: AgentId, hooks: Rc<dyn AgentUiHooks>, c
 
 pub(crate) fn find_agent_ui_hooks(agent_id: &AgentId, cx: &App) -> Option<Rc<dyn AgentUiHooks>> {
     cx.try_global::<RegisteredHooks>()?.0.get(agent_id).cloned()
+}
+
+/// A nested folder can be a separate project. Only exact roots inherit the
+/// workspace's other folders and linked-worktree grouping.
+pub(crate) fn session_folders_outside_project(
+    thread: &acp_thread::AcpThread,
+    project_folders: &PathList,
+    cx: &App,
+) -> Option<PathList> {
+    let connection = thread.connection();
+    find_agent_ui_hooks(&connection.agent_id(), cx)?
+        .session_folders(connection, thread.session_id(), cx)
+        .filter(|folders| {
+            folders
+                .paths()
+                .iter()
+                .any(|path| !project_folders.paths().contains(path))
+        })
 }
 
 /// Uses the hooks of the agent that owns the mentioned thread, which may

@@ -19,6 +19,44 @@ use std::sync::Arc;
 
 const MAX_CHILD_SESSIONS: usize = 2000;
 
+#[derive(Default)]
+struct SessionMoves {
+    revision: u64,
+    requests: usize,
+    latest: HashMap<String, (u64, String)>,
+}
+
+// A session can move while a history or transcript request is in flight.
+// Overlapping requests must each compare against their own starting point.
+pub(crate) struct PendingSessionRequest {
+    moves: Arc<RwLock<SessionMoves>>,
+    revision: u64,
+}
+
+impl PendingSessionRequest {
+    pub(crate) fn moved_to(&self, session_id: &str) -> Option<String> {
+        let moves = self.moves.read();
+        let (revision, directory) = moves.latest.get(session_id)?;
+        (*revision > self.revision).then(|| directory.clone())
+    }
+
+    pub(crate) fn reconcile_location(&self, session: &mut SessionInfo) {
+        if let Some(directory) = self.moved_to(&session.id) {
+            session.location = Some(crate::types::Location { directory });
+        }
+    }
+}
+
+impl Drop for PendingSessionRequest {
+    fn drop(&mut self) {
+        let mut moves = self.moves.write();
+        moves.requests -= 1;
+        if moves.requests == 0 {
+            moves.latest.clear();
+        }
+    }
+}
+
 /// Every clone talks to the same service: when the service moves to another
 /// address or password, [`OpenCodeClient::set_endpoint`] updates them all.
 #[derive(Clone)]
@@ -27,6 +65,7 @@ pub struct OpenCodeClient {
     endpoint: Arc<RwLock<Endpoint>>,
     config_changes: Arc<RwLock<watch::Sender<()>>>,
     child_sessions: Arc<RwLock<HashSet<String>>>,
+    session_moves: Arc<RwLock<SessionMoves>>,
 }
 
 impl OpenCodeClient {
@@ -36,7 +75,28 @@ impl OpenCodeClient {
             endpoint: Arc::new(RwLock::new(Endpoint::new(registration)?)),
             config_changes: Arc::new(RwLock::new(watch::channel(()).0)),
             child_sessions: Arc::new(RwLock::new(HashSet::default())),
+            session_moves: Arc::default(),
         })
+    }
+
+    pub(crate) fn track_session_moves(&self) -> PendingSessionRequest {
+        let mut moves = self.session_moves.write();
+        moves.requests += 1;
+        PendingSessionRequest {
+            moves: self.session_moves.clone(),
+            revision: moves.revision,
+        }
+    }
+
+    pub(crate) fn record_session_move(&self, session_id: &str, directory: &str) {
+        let mut moves = self.session_moves.write();
+        if moves.requests > 0 {
+            moves.revision += 1;
+            let revision = moves.revision;
+            moves
+                .latest
+                .insert(session_id.to_owned(), (revision, directory.to_owned()));
+        }
     }
 
     pub fn set_endpoint(&self, registration: &ServiceRegistration) -> Result<()> {
@@ -46,6 +106,7 @@ impl OpenCodeClient {
             log::info!("The OpenCode service moved to {}", endpoint.base_url);
             *current = endpoint;
             self.child_sessions.write().clear();
+            self.session_moves.write().latest.clear();
         }
         Ok(())
     }
@@ -67,6 +128,7 @@ impl OpenCodeClient {
     /// The newest root sessions, up to `limit`.
     pub async fn list_all_sessions(&self, limit: usize) -> Result<Vec<SessionInfo>> {
         const PAGE_SIZE: usize = 200;
+        let request = self.track_session_moves();
         let mut sessions = Vec::new();
         let mut cursor: Option<String> = None;
         let mut seen = HashSet::default();
@@ -88,6 +150,9 @@ impl OpenCodeClient {
             }
         }
         sessions.truncate(limit);
+        for session in &mut sessions {
+            request.reconcile_location(session);
+        }
         Ok(sessions)
     }
 
@@ -100,8 +165,14 @@ impl OpenCodeClient {
         if let Some(cursor) = request.cursor {
             query.push(("cursor", cursor));
         }
-        self.request_json(Method::GET, "/api/session", &query, None)
-            .await
+        let pending = self.track_session_moves();
+        let mut page: SessionPage = self
+            .request_json(Method::GET, "/api/session", &query, None)
+            .await?;
+        for session in &mut page.data {
+            pending.reconcile_location(session);
+        }
+        Ok(page)
     }
 
     /// Sessions the server is executing right now.
@@ -127,7 +198,10 @@ impl OpenCodeClient {
 
     pub async fn fetch_session(&self, session_id: &str) -> Result<SessionInfo> {
         let path = format!("/api/session/{}", path_segment(session_id));
-        self.request_data(Method::GET, &path, &[], None).await
+        let request = self.track_session_moves();
+        let mut session = self.request_data(Method::GET, &path, &[], None).await?;
+        request.reconcile_location(&mut session);
+        Ok(session)
     }
 
     pub async fn list_all_messages(&self, session_id: &str) -> Result<Vec<Message>> {
@@ -169,8 +243,12 @@ impl OpenCodeClient {
 
     pub async fn create_session(&self, directory: &str) -> Result<SessionInfo> {
         let body = serde_json::json!({ "location": { "directory": directory } });
-        self.request_data(Method::POST, "/api/session", &[], Some(&body))
-            .await
+        let request = self.track_session_moves();
+        let mut session = self
+            .request_data(Method::POST, "/api/session", &[], Some(&body))
+            .await?;
+        request.reconcile_location(&mut session);
+        Ok(session)
     }
 
     /// Admits a prompt and returns once the server has accepted it; the turn

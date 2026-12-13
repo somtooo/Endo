@@ -91,7 +91,7 @@ pub(crate) fn start(client: OpenCodeClient, cx: &mut App) {
         .detach();
 }
 
-async fn sync_all(client: &OpenCodeClient, cx: &mut AsyncApp) -> Result<()> {
+pub(crate) async fn sync_all(client: &OpenCodeClient, cx: &mut AsyncApp) -> Result<()> {
     let store = cx.update(|cx| ThreadMetadataStore::global(cx));
     let reload = cx.update(|cx| store.read(cx).reload_task());
     reload.await;
@@ -144,7 +144,7 @@ async fn sync_all(client: &OpenCodeClient, cx: &mut AsyncApp) -> Result<()> {
                 rename_history_row(&session.id, title, cx);
             }
             if let Some(location) = &session.location {
-                move_history_row(&session.id, &location.directory, cx);
+                move_history_row(&session.id, &location.directory, None, cx);
             }
         }
         store.update(cx, |store, cx| {
@@ -198,17 +198,27 @@ pub(crate) fn rename_history_row(session_id: &str, title: &str, cx: &mut App) {
 
 /// Moves an OpenCode D row to the folder its session moved to, so the sidebar
 /// lists it under that project.
-pub(crate) fn move_history_row(session_id: &str, directory: &str, cx: &mut App) {
+pub(crate) fn move_history_row(
+    session_id: &str,
+    directory: &str,
+    project_paths: Option<WorktreePaths>,
+    cx: &mut App,
+) {
     let store = ThreadMetadataStore::global(cx);
-    let folder_paths = PathList::new(&[PathBuf::from(directory)]);
+    let folders = PathList::new(&[directory]);
+    let Some(directory) = folders.paths().first() else {
+        return;
+    };
     let moved = row_for(store.read(cx), session_id)
-        .filter(|entry| entry.folder_paths() != &folder_paths)
+        .filter(|entry| !entry.references_folder_path(directory))
         .map(|entry| ThreadMetadata {
-            worktree_paths: WorktreePaths::from_folder_paths(&folder_paths),
+            worktree_paths: project_paths
+                .filter(|paths| paths.folder_path_list().paths().contains(directory))
+                .unwrap_or_else(|| WorktreePaths::from_folder_paths(&folders)),
             ..entry.clone()
         });
     if let Some(moved) = moved {
-        store.update(cx, |store, cx| store.save(moved, cx));
+        store.update(cx, |store, cx| store.save_session(moved, cx));
     }
 }
 
@@ -409,6 +419,53 @@ mod tests {
             );
             assert!(!row_for(store, "ses_listed").expect("listed row").archived);
             assert!(row_for(store, "ses_unused").is_none());
+        });
+    }
+
+    #[gpui::test]
+    async fn sync_preserves_other_roots_of_the_sessions_workspace(cx: &mut TestAppContext) {
+        let harness = Harness::new(cx).await;
+        harness.serve("ses_multi", |_| {});
+        let sync = |cx: &mut TestAppContext| {
+            let client = harness.connection.client().clone();
+            cx.spawn(async move |mut cx| sync_all(&client, &mut cx).await)
+        };
+        sync(cx).await.expect("initial sync");
+        cx.update(|cx| {
+            ThreadMetadataStore::global(cx).update(cx, |store, cx| {
+                let mut row = row_for(store, "ses_multi").expect("synced row").clone();
+                let mut folders = row.folder_paths().paths().to_vec();
+                folders.push(PathBuf::from("/other-root"));
+                row.worktree_paths = WorktreePaths::from_folder_paths(&PathList::new(&folders));
+                store.save(row, cx);
+            });
+        });
+        sync(cx).await.expect("refresh");
+        cx.update(|cx| {
+            let store = ThreadMetadataStore::global(cx);
+            let workspace_paths = row_for(store.read(cx), "ses_multi")
+                .expect("existing row")
+                .worktree_paths
+                .clone();
+            assert_eq!(workspace_paths.folder_path_list().paths().len(), 2);
+            move_history_row("ses_multi", "/elsewhere", Some(workspace_paths.clone()), cx);
+            assert!(
+                row_for(store.read(cx), "ses_multi")
+                    .expect("moved row")
+                    .references_folder_path(std::path::Path::new("/elsewhere"))
+            );
+            move_history_row(
+                "ses_multi",
+                "/other-root",
+                Some(workspace_paths.clone()),
+                cx,
+            );
+            assert_eq!(
+                row_for(store.read(cx), "ses_multi")
+                    .expect("returned row")
+                    .folder_paths(),
+                workspace_paths.folder_path_list()
+            );
         });
     }
 

@@ -727,6 +727,17 @@ impl MultiWorkspace {
             .0
     }
 
+    /// Show a project in the sidebar without opening or activating a workspace.
+    pub fn add_project_group(&mut self, key: ProjectGroupKey, cx: &mut Context<Self>) {
+        let count = self.project_groups.len();
+        self.ensure_project_group_state(key);
+        if self.project_groups.len() != count {
+            cx.emit(MultiWorkspaceEvent::ProjectGroupsChanged);
+            self.serialize(cx);
+            cx.notify();
+        }
+    }
+
     /// Ensures a project group exists for `key`, creating one if needed.
     fn ensure_project_group_state(&mut self, key: ProjectGroupKey) {
         if key.path_list().paths().is_empty() {

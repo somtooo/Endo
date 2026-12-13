@@ -253,6 +253,7 @@ impl OpenCodeSession {
 
     pub(crate) fn resync(&mut self, cx: &mut Context<Self>) -> Task<Result<()>> {
         let generation = self.sync.start_resync();
+        let request = self.client.track_session_moves();
         let client = self.client.clone();
         let session_id = self.id.clone();
         let connection = self.connection.clone();
@@ -301,6 +302,9 @@ impl OpenCodeSession {
             // A move missed while the stream was down. Before the snapshot is
             // shown, since its file paths resolve against the session's folder.
             let moved_to = this.read_with(cx, |this, _| {
+                if request.moved_to(&session_id).is_some() {
+                    return None;
+                }
                 snapshot
                     .directory
                     .clone()

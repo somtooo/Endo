@@ -1285,7 +1285,14 @@ impl AgentPanel {
             .active_terminal_id()
             .map(|terminal_id| terminal_id.to_key_string());
 
-        let last_active_thread = if last_active_terminal_id.is_some() {
+        let last_active_thread = if last_active_terminal_id.is_some()
+            || self.active_conversation_view().is_some_and(|view| {
+                self.thread_belongs_elsewhere(
+                    view.read(cx),
+                    self.project.read(cx).worktree_paths(cx).folder_path_list(),
+                    cx,
+                )
+            }) {
             None
         } else {
             let is_draft_active = self.active_thread_is_draft(cx);
@@ -1384,9 +1391,10 @@ impl AgentPanel {
                 })
                 .await;
 
-            let has_open_project = workspace
-                .read_with(cx, |workspace, cx| !workspace.root_paths(cx).is_empty())
-                .unwrap_or(false);
+            let workspace_folders = workspace
+                .read_with(cx, |workspace, cx| PathList::new(&workspace.root_paths(cx)))
+                .unwrap_or_default();
+            let has_open_project = !workspace_folders.is_empty();
             let terminal_id_to_restore = if has_open_project {
                 serialized_panel
                     .as_ref()
@@ -1457,14 +1465,16 @@ impl AgentPanel {
                                 });
                                 primary
                                     .or(fallback)
-                                    .filter(|entry| !entry.archived)
+                                    .filter(|entry| {
+                                        !entry.archived && entry.folder_paths() == &workspace_folders
+                                    })
                                     .map(|entry| entry.thread_id)
                             });
                             match thread_id {
                                 Some(thread_id) => Some((info, thread_id)),
                                 None => {
                                     log::info!(
-                                        "last active thread is archived or missing, skipping restoration"
+                                        "last active thread was archived, moved or removed, skipping restoration"
                                     );
                                     None
                                 }
@@ -1619,14 +1629,16 @@ impl AgentPanel {
         });
 
         let connection_store = cx.new(|cx| AgentConnectionStore::new(project.clone(), cx));
+        let mut previous_paths = project.read(cx).worktree_paths(cx);
         let _project_subscription =
-            cx.subscribe(&project, |this, _project, event, cx| match event {
+            cx.subscribe(&project, move |this, project, event, cx| match event {
                 project::Event::WorktreeAdded(_)
                 | project::Event::WorktreeRemoved(_)
                 | project::Event::WorktreeOrderChanged
                 | project::Event::WorktreePathsChanged { .. } => {
                     this.ensure_native_agent_connection(cx);
-                    this.update_thread_work_dirs(cx);
+                    this.update_thread_work_dirs(previous_paths.folder_path_list(), cx);
+                    previous_paths = project.read(cx).worktree_paths(cx);
                     this.persist_all_terminal_metadata(cx);
                     cx.notify();
                 }
@@ -4259,17 +4271,53 @@ impl AgentPanel {
         false
     }
 
-    fn update_thread_work_dirs(&self, cx: &mut Context<Self>) {
+    fn thread_belongs_elsewhere(
+        &self,
+        view: &ConversationView,
+        folders: &PathList,
+        cx: &App,
+    ) -> bool {
+        if let Some(thread) = view.root_thread(cx) {
+            return crate::agent_ui_hooks::session_folders_outside_project(
+                thread.read(cx),
+                folders,
+                cx,
+            )
+            .is_some();
+        }
+        // While loading, the saved row may already have followed a server move.
+        view.root_session_id.is_some()
+            && ThreadMetadataStore::try_global(cx).is_some_and(|store| {
+                store.read(cx).entry(view.thread_id).is_some_and(|row| {
+                    crate::agent_ui_hooks::find_agent_ui_hooks(&row.agent_id, cx)
+                        .is_some_and(|hooks| hooks.supports_session_moves())
+                        && row.folder_paths() != folders
+                })
+            })
+    }
+
+    fn update_thread_work_dirs(&self, previous_folders: &PathList, cx: &mut Context<Self>) {
         let new_work_dirs = self.project.read(cx).default_path_list(cx);
         let new_worktree_paths = self.project.read(cx).worktree_paths(cx);
 
-        if let Some(conversation_view) = self.active_conversation_view() {
-            conversation_view.update(cx, |conversation_view, cx| {
-                conversation_view.set_work_dirs(new_work_dirs.clone(), cx);
-            });
-        }
-
-        for conversation_view in self.retained_threads.values() {
+        let mut thread_ids = Vec::new();
+        for conversation_view in self
+            .active_conversation_view()
+            .into_iter()
+            .chain(self.retained_threads.values())
+        {
+            let view = conversation_view.read(cx);
+            // A loading view has only the saved row, which still describes
+            // the workspace before this change. A live session reports its root.
+            let folders = if view.root_thread(cx).is_some() {
+                new_worktree_paths.folder_path_list()
+            } else {
+                previous_folders
+            };
+            if self.thread_belongs_elsewhere(view, folders, cx) {
+                continue;
+            }
+            thread_ids.push(view.thread_id);
             conversation_view.update(cx, |conversation_view, cx| {
                 conversation_view.set_work_dirs(new_work_dirs.clone(), cx);
             });
@@ -4283,10 +4331,6 @@ impl AgentPanel {
         // the project's current worktrees. Without this, threads saved
         // before a worktree was added would have stale paths and not
         // appear under the correct sidebar group.
-        let mut thread_ids: Vec<ThreadId> = self.retained_threads.keys().copied().collect();
-        if let Some(active_id) = self.active_thread_id(cx) {
-            thread_ids.push(active_id);
-        }
         if !thread_ids.is_empty() {
             ThreadMetadataStore::global(cx).update(cx, |store, cx| {
                 store.update_worktree_paths(&thread_ids, new_worktree_paths, cx);
@@ -7684,6 +7728,29 @@ mod tests {
                 panel.active_conversation_view().is_none(),
                 "workspace B should have no active thread when it had no prior conversation"
             );
+        });
+
+        // The old panel still names this thread, but its saved project changed.
+        cx.update(|_, cx| {
+            ThreadMetadataStore::global(cx).update(cx, |store, cx| {
+                let id = panel_a
+                    .read(cx)
+                    .active_thread_id(cx)
+                    .expect("active thread");
+                let mut row = store.entry(id).expect("saved thread").clone();
+                row.worktree_paths =
+                    WorktreePaths::from_folder_paths(&PathList::new(&[Path::new(
+                        "/project_a/sub",
+                    )]));
+                store.save(row, cx);
+            });
+        });
+        let async_cx = cx.update(|window, cx| window.to_async(cx));
+        let restored = AgentPanel::load(workspace_a.downgrade(), async_cx)
+            .await
+            .expect("reload old workspace");
+        restored.read_with(cx, |panel, _| {
+            assert!(panel.active_conversation_view().is_none())
         });
     }
 

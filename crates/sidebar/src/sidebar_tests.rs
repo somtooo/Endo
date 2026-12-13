@@ -9293,6 +9293,141 @@ async fn test_same_named_worktree_chips_are_deduplicated(cx: &mut TestAppContext
 }
 
 #[gpui::test]
+async fn sidebar_replays_a_move_synced_before_the_window_opened(cx: &mut TestAppContext) {
+    init_test(cx);
+    let fs = FakeFs::new(cx.executor());
+    fs.insert_tree("/project", serde_json::json!({ "src": {} }))
+        .await;
+    cx.update(|cx| <dyn fs::Fs>::set_global(fs.clone(), cx));
+    let project = project::Project::test(fs.clone(), ["/project".as_ref()], cx).await;
+    let second_project = project::Project::test(fs, ["/project".as_ref()], cx).await;
+    cx.run_until_parked();
+    let session_id = acp::SessionId::new("offline");
+    save_thread_metadata(
+        session_id.clone(),
+        Some("Offline".into()),
+        Utc::now(),
+        None,
+        None,
+        &project,
+        cx,
+    );
+    cx.update(|cx| {
+        ThreadMetadataStore::global(cx).update(cx, |store, cx| {
+            let mut row = store
+                .entry_by_session(&session_id)
+                .expect("saved row")
+                .clone();
+            row.worktree_paths =
+                WorktreePaths::from_folder_paths(&PathList::new(&["/project/src"]));
+            store.save_session(row, cx);
+        });
+    });
+    cx.run_until_parked();
+    for project in [project, second_project] {
+        let (multi_workspace, cx) =
+            cx.add_window_view(|window, cx| MultiWorkspace::test_new(project, window, cx));
+        let sidebar = setup_sidebar(&multi_workspace, cx);
+        cx.run_until_parked();
+        multi_workspace.read_with(cx, |mw, cx| {
+            let store = ThreadMetadataStore::global(cx);
+            let row = store
+                .read(cx)
+                .entry_by_session(&session_id)
+                .expect("synced row");
+            assert_eq!(row.folder_paths(), &PathList::new(&["/project/src"]));
+            assert_eq!(mw.project_group_keys().len(), 2);
+        });
+        sidebar.read_with(cx, |sidebar, _| {
+            assert!(has_thread_entry(sidebar, &session_id))
+        });
+    }
+}
+
+#[gpui::test]
+async fn running_session_moves_to_a_closed_nested_project(cx: &mut TestAppContext) {
+    let project = init_test_project_with_agent_panel("/project", cx).await;
+    let (multi_workspace, cx) =
+        cx.add_window_view(|window, cx| MultiWorkspace::test_new(project, window, cx));
+    let (sidebar, panel) = setup_sidebar_with_agent_panel(&multi_workspace, cx);
+    let connection = StubAgentConnection::new();
+    open_thread_with_connection(&panel, connection.clone(), cx);
+    send_message(&panel, cx);
+    let session_id = active_session_id(&panel, cx);
+    let running_groups = |cx: &VisualTestContext| {
+        sidebar.read_with(cx, |sidebar, _| {
+            sidebar
+                .contents
+                .entries
+                .iter()
+                .filter_map(|entry| match entry {
+                    ListEntry::ProjectHeader {
+                        label,
+                        has_running_threads: true,
+                        ..
+                    } => Some(label.to_string()),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        })
+    };
+    assert_eq!(running_groups(cx), ["project"]);
+    let destination = PathList::new(&[Path::new("/project/src")]);
+    cx.update(|_, cx| {
+        ThreadMetadataStore::global(cx).update(cx, |store, cx| {
+            let mut row = store
+                .entry_by_session(&session_id)
+                .expect("running row")
+                .clone();
+            row.worktree_paths = WorktreePaths::from_folder_paths(&destination);
+            store.save_session(row, cx);
+        });
+    });
+    cx.run_until_parked();
+    assert_eq!(running_groups(cx), ["src"]);
+    sidebar.read_with(cx, |sidebar, cx| {
+        assert!(sidebar.mru_entries_for_switcher(cx).iter().any(|entry| {
+            matches!(entry, ThreadSwitcherEntry::Thread(row) if row.metadata.session_id.as_ref() == Some(&session_id))
+        }));
+        let mut rows = sidebar
+            .contents
+            .entries
+            .iter()
+            .filter_map(|entry| match entry {
+                ListEntry::Thread(thread) => Some(thread),
+                _ => None,
+            });
+        let row = rows.next().expect("moved row");
+        assert_eq!(row.metadata.folder_paths(), &destination);
+        assert_eq!(row.status, AgentThreadStatus::Running);
+        assert!(rows.next().is_none());
+    });
+    sidebar.update_in(cx, |sidebar, window, cx| {
+        sidebar.fold_all(&editor::actions::FoldAll, window, cx);
+    });
+    cx.run_until_parked();
+    sidebar.read_with(cx, |sidebar, _| {
+        assert!(!has_thread_entry(sidebar, &session_id))
+    });
+    assert_eq!(running_groups(cx), ["src"]);
+    connection.end_turn(session_id.clone(), acp_v1::StopReason::EndTurn);
+    cx.run_until_parked();
+    assert!(running_groups(cx).is_empty());
+
+    let moved_id = thread_id_for(&session_id, cx);
+    panel.read_with(cx, |panel, cx| {
+        assert_eq!(panel.active_thread_id(cx), Some(moved_id))
+    });
+    sidebar.update_in(cx, |sidebar, window, cx| {
+        sidebar.archive_thread(&session_id, window, cx);
+    });
+    cx.run_until_parked();
+    panel.read_with(cx, |panel, cx| {
+        assert_ne!(panel.active_thread_id(cx), Some(moved_id))
+    });
+}
+
+#[gpui::test]
 async fn test_absorbed_worktree_running_thread_shows_live_status(cx: &mut TestAppContext) {
     // When a worktree workspace is absorbed under the main repo, a
     // running thread in the worktree's agent panel should still show
@@ -11609,7 +11744,7 @@ async fn test_linked_worktree_threads_not_duplicated_across_groups(cx: &mut Test
     // group as non-empty and doesn't create a spurious draft there.
     let wt_session_id = acp::SessionId::new(Arc::from("wt-thread"));
     save_thread_metadata(
-        wt_session_id,
+        wt_session_id.clone(),
         Some("Worktree Thread".into()),
         chrono::TimeZone::with_ymd_and_hms(&Utc, 2024, 1, 1, 0, 0, 0).unwrap(),
         None,
@@ -11638,6 +11773,28 @@ async fn test_linked_worktree_threads_not_duplicated_across_groups(cx: &mut Test
             "  Worktree Thread {wt-feature-a}",
         ]
     );
+
+    let move_to = |path: &str, cx: &mut VisualTestContext| {
+        cx.update(|_, cx| {
+            ThreadMetadataStore::global(cx).update(cx, |store, cx| {
+                let mut row = store
+                    .entry_by_session(&wt_session_id)
+                    .expect("worktree row")
+                    .clone();
+                row.worktree_paths = WorktreePaths::from_folder_paths(&PathList::new(&[path]));
+                store.save_session(row, cx);
+            });
+        });
+        cx.run_until_parked();
+    };
+    move_to("/project", cx);
+    move_to("/wt-feature-a", cx);
+    multi_workspace.read_with(cx, |mw, _| assert_eq!(mw.project_group_keys().len(), 2));
+    move_to("/elsewhere", cx);
+    sidebar.read_with(cx, |sidebar, _| {
+        assert!(has_thread_entry(sidebar, &wt_session_id))
+    });
+    multi_workspace.read_with(cx, |mw, _| assert_eq!(mw.project_group_keys().len(), 3));
 }
 
 fn thread_id_for(session_id: &acp::SessionId, cx: &mut TestAppContext) -> ThreadId {
