@@ -433,13 +433,27 @@ impl OpenCodeConnection {
         directory: &str,
         cx: &mut App,
     ) {
-        history::move_history_row(session_id, directory, cx);
+        self.client.record_session_move(session_id, directory);
+        let thread = self.thread(session_id, cx);
+        let project_paths = thread
+            .as_ref()
+            .map(|thread| thread.read(cx).project().read(cx).worktree_paths(cx));
+        let work_dirs = session_work_dirs(
+            directory,
+            project_paths.as_ref().map(|paths| paths.folder_path_list()),
+        );
+        history::move_history_row(session_id, directory, project_paths, cx);
         let Some(session) = self.session(session_id) else {
             return;
         };
         session.update(cx, |session, _| {
             session.set_directory(directory.to_string())
         });
+        if let Some(thread) = thread
+            && thread.read(cx).work_dirs() != Some(&work_dirs)
+        {
+            thread.update(cx, |thread, cx| thread.set_work_dirs(work_dirs, cx));
+        }
         // Commands and skills come from the folder the session works in.
         let project_setup = self.load_project_setup(directory, cx);
         let directory = directory.to_string();
@@ -658,6 +672,7 @@ impl OpenCodeConnection {
         else {
             return Task::ready(Err(anyhow!(MISSING_FOLDER)));
         };
+        let request = client.track_session_moves();
         let register_mcp = self.mcp.forward_servers(&project, &directory, cx);
         let project_setup = self.load_project_setup(&directory, cx);
         cx.spawn(async move |cx| {
@@ -710,11 +725,22 @@ impl OpenCodeConnection {
             if let Some(thread) = cx.update(|cx| self.loaded_thread(&session.id, cx)) {
                 return thread.await;
             }
-            let work_dirs = if work_dirs.paths().is_empty() {
-                PathList::new(&[PathBuf::from(&directory)])
-            } else {
-                work_dirs
-            };
+            // A move before registration has no live session to update yet.
+            if let Some(moved_to) = request.moved_to(&session.id)
+                && moved_to != directory
+            {
+                let mut session = session;
+                session.model = Some(config.model);
+                session.agent = Some(config.agent);
+                session.location = Some(crate::types::Location {
+                    directory: moved_to,
+                });
+                return cx
+                    .update(|cx| self.open_thread(session, false, project, work_dirs, cx))
+                    .await;
+            }
+            drop(request);
+            let work_dirs = session_work_dirs(&directory, Some(&work_dirs));
             let (thread, session) = cx.update(|cx| {
                 let action_log = cx.new(|_| ActionLog::new(project.clone()));
                 let thread = cx.new(|cx| {
@@ -1022,6 +1048,19 @@ impl std::error::Error for SharedConnectError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         Some(self.0.as_ref().as_ref())
     }
+}
+
+fn session_work_dirs(directory: &str, project: Option<&PathList>) -> PathList {
+    let folders = PathList::new(&[directory]);
+    project
+        .filter(|paths| {
+            folders
+                .paths()
+                .iter()
+                .all(|folder| paths.paths().contains(folder))
+        })
+        .cloned()
+        .unwrap_or(folders)
 }
 
 fn first_folder(work_dirs: &PathList) -> Option<String> {
@@ -3136,6 +3175,35 @@ pub(crate) mod thread_sync_tests {
     }
 
     #[gpui::test]
+    async fn startup_history_cannot_undo_a_newer_move(cx: &mut TestAppContext) {
+        let harness = Harness::new(cx).await;
+        run_session_elsewhere(&harness, cx);
+        let (release, held) = oneshot::channel();
+        harness
+            .service
+            .lock()
+            .expect("fake service lock")
+            .held
+            .insert("/api/session".into(), held);
+        let client = harness.connection.client().clone();
+        let sync = cx.spawn(async move |mut cx| history::sync_all(&client, &mut cx).await);
+        cx.run_until_parked();
+        harness.send_for(
+            "ses_tui",
+            "session.moved",
+            json!({ "location": { "directory": OTHER_DIRECTORY } }),
+            Durability::Durable,
+            cx,
+        );
+        drop(release);
+        sync.await.expect("history sync");
+        assert_eq!(
+            history_row(cx, "ses_tui").map(|row| row.folder_paths().clone()),
+            Some(PathList::new(&[OTHER_DIRECTORY]))
+        );
+    }
+
+    #[gpui::test]
     async fn a_session_moved_elsewhere_moves_in_the_sidebar(cx: &mut TestAppContext) {
         let harness = Harness::new(cx).await;
         run_session_elsewhere(&harness, cx);
@@ -3151,6 +3219,35 @@ pub(crate) mod thread_sync_tests {
             history_row(cx, "ses_tui").map(|row| row.folder_paths().clone()),
             Some(PathList::new(&[PathBuf::from(OTHER_DIRECTORY)]))
         );
+    }
+
+    #[gpui::test]
+    async fn move_during_initial_fetch_updates_the_threads_work_dirs(cx: &mut TestAppContext) {
+        let harness = Harness::new(cx).await;
+        harness.serve(SESSION, |_| {});
+        let (release, held) = oneshot::channel();
+        harness
+            .service
+            .lock()
+            .expect("fake service lock")
+            .held
+            .insert(format!("/api/session/{SESSION}"), held);
+        let opening = harness.load(SESSION, cx);
+        cx.run_until_parked();
+        harness.serve(SESSION, |session| {
+            session.directory = Some(OTHER_DIRECTORY.into())
+        });
+        harness.send(
+            "session.moved",
+            json!({ "location": { "directory": OTHER_DIRECTORY } }),
+            Durability::Durable,
+            cx,
+        );
+        drop(release);
+        let thread = opening.await.expect("open moved thread");
+        thread.read_with(cx, |thread, _| {
+            assert_eq!(thread.work_dirs(), Some(&PathList::new(&[OTHER_DIRECTORY])));
+        });
     }
 
     #[gpui::test]
@@ -3175,6 +3272,10 @@ pub(crate) mod thread_sync_tests {
         cx.update(|cx| {
             // The agent panel saves an open thread's sidebar row with these
             // folders, so the row follows the move.
+            assert_eq!(
+                thread.read(cx).work_dirs(),
+                Some(&PathList::new(&[OTHER_DIRECTORY]))
+            );
             assert_eq!(
                 harness.connection.session_folders(SESSION, cx),
                 Some(PathList::new(&[PathBuf::from(OTHER_DIRECTORY)]))
@@ -3218,6 +3319,57 @@ pub(crate) mod thread_sync_tests {
             )
         });
         drop(thread);
+    }
+
+    #[gpui::test]
+    async fn a_second_reload_can_discover_a_move_after_an_earlier_event(cx: &mut TestAppContext) {
+        let harness = Harness::new(cx).await;
+        harness.serve(SESSION, |_| {});
+        let _thread = harness.open(SESSION, cx).await;
+        let held = harness.hold_messages(SESSION);
+        cx.update(|cx| harness.connection.catch_up_after_reconnect(cx));
+        cx.run_until_parked();
+        harness.send(
+            "session.moved",
+            json!({ "location": { "directory": OTHER_DIRECTORY } }),
+            Durability::Durable,
+            cx,
+        );
+        // The server moved back while disconnected. Only the second snapshot sees it.
+        cx.update(|cx| harness.connection.catch_up_after_reconnect(cx));
+        cx.run_until_parked();
+        drop(held);
+        cx.run_until_parked();
+        cx.update(|cx| {
+            assert_eq!(
+                harness.connection.session_folders(SESSION, cx),
+                Some(PathList::new(&[DIRECTORY]))
+            );
+        });
+    }
+
+    #[gpui::test]
+    async fn a_move_during_reload_wins_over_the_older_snapshot(cx: &mut TestAppContext) {
+        let harness = Harness::new(cx).await;
+        harness.serve(SESSION, |_| {});
+        let _thread = harness.open(SESSION, cx).await;
+        let held = harness.hold_messages(SESSION);
+        cx.update(|cx| harness.connection.catch_up_after_reconnect(cx));
+        cx.run_until_parked();
+        harness.send(
+            "session.moved",
+            json!({ "location": { "directory": OTHER_DIRECTORY } }),
+            Durability::Durable,
+            cx,
+        );
+        drop(held);
+        cx.run_until_parked();
+        cx.update(|cx| {
+            assert_eq!(
+                harness.connection.session_folders(SESSION, cx),
+                Some(PathList::new(&[PathBuf::from(OTHER_DIRECTORY)]))
+            );
+        });
     }
 
     #[gpui::test]
