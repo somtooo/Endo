@@ -7898,7 +7898,7 @@ impl ThreadView {
                         })
                         .on_scroll(cx.listener(Self::handle_user_message_scroll))
                         .into_any_element()
-                } else if this.generating_indicator_in_list {
+                } else if this.generating_indicator_in_list && index == entries.len() {
                     let confirmation = this.thread.read(cx).is_waiting_for_confirmation()
                         || this.has_pending_request_elicitation(cx);
                     let rendered = this.render_generating(confirmation, window, cx);
@@ -9370,15 +9370,18 @@ impl ThreadView {
         let is_generating =
             matches!(thread.status(), ThreadStatus::Generating) && !thread.is_compacting();
 
-        if is_generating && !self.generating_indicator_in_list {
-            let entries_count = self.thread.read(cx).entries().len();
-            self.list_state.splice(entries_count..entries_count, 1);
-            self.generating_indicator_in_list = true;
-        } else if !is_generating && self.generating_indicator_in_list {
-            let entries_count = self.thread.read(cx).entries().len();
-            self.list_state.splice(entries_count..entries_count + 1, 0);
-            self.generating_indicator_in_list = false;
+        if is_generating == self.generating_indicator_in_list {
+            return;
         }
+        // A status change can arrive before the list has processed a message
+        // from the same update. The indicator is always the list's last item.
+        let end = self.list_state.item_count();
+        if is_generating {
+            self.list_state.splice(end..end, 1);
+        } else {
+            self.list_state.splice(end.saturating_sub(1)..end, 0);
+        }
+        self.generating_indicator_in_list = is_generating;
     }
 
     fn render_generating(&self, confirmation: bool, window: &Window, cx: &App) -> impl IntoElement {
