@@ -2215,6 +2215,7 @@ impl ConversationView {
                     active.update(cx, |active, cx| {
                         active.cancel_response_anchor();
                         active.sync_editor_mode(cx);
+                        active.sync_generating_indicator(cx);
                     });
                 }
             }
@@ -6366,6 +6367,150 @@ pub(crate) mod tests {
         view.read_with(cx, |view, _| {
             assert!(view.generating_indicator_in_list);
             assert_eq!(view.turn_fields.turn_started_at, Some(turn_started_at));
+        });
+    }
+
+    #[gpui::test]
+    async fn test_batched_compaction_and_entry_update_does_not_duplicate_generating_row(
+        cx: &mut TestAppContext,
+    ) {
+        init_test(cx);
+        let connection = StubAgentConnection::new().with_receipt_submissions(true);
+        let (conversation, cx) =
+            setup_conversation_view(StubAgentServer::new(connection.clone()), cx).await;
+        add_to_workspace(conversation.clone(), cx);
+        let view = active_thread(&conversation, cx);
+        let thread = view.read_with(cx, |view, _| view.thread.clone());
+
+        thread.update(cx, |thread, cx| {
+            thread
+                .update_session_state(
+                    acp_v2::StateUpdate::Running(acp_v2::RunningStateUpdate::new()),
+                    cx,
+                )
+                .expect("running");
+            thread
+                .upsert_assistant_message(
+                    acp_v2::AgentMessage::new("msg_1").content(vec!["step 1".into()]),
+                    cx,
+                )
+                .expect("initial message");
+        });
+        cx.run_until_parked();
+        view.read_with(cx, |view, cx| {
+            assert!(view.generating_indicator_in_list);
+            assert_thread_list_item_count_matches_entries(view, cx);
+        });
+
+        // Updating an existing entry and pushing an in-progress compaction in the
+        // same thread update delivers `EntryUpdated` while `NewEntry` is still queued.
+        thread.update(cx, |thread, cx| {
+            thread
+                .upsert_assistant_message(
+                    acp_v2::AgentMessage::new("msg_1").content(vec!["step 1 updated".into()]),
+                    cx,
+                )
+                .expect("updated message");
+            thread.upsert_context_compaction_update(
+                acp_v2::CompactionUpdate::new("cmp_1")
+                    .status(acp_v2::CompactionStatus::InProgress),
+                cx,
+            );
+        });
+        cx.run_until_parked();
+        view.read_with(cx, |view, cx| {
+            assert!(!view.generating_indicator_in_list);
+            assert_thread_list_item_count_matches_entries(view, cx);
+        });
+
+        // Finishing compaction restores a single generating indicator row.
+        thread.update(cx, |thread, cx| {
+            thread.upsert_context_compaction_update(
+                acp_v2::CompactionUpdate::new("cmp_1")
+                    .status(acp_v2::CompactionStatus::Completed),
+                cx,
+            );
+        });
+        cx.run_until_parked();
+        view.read_with(cx, |view, cx| {
+            assert!(view.generating_indicator_in_list);
+            assert_thread_list_item_count_matches_entries(view, cx);
+        });
+
+        // Ending the turn while pushing a final entry in the same batch removes
+        // the generating indicator cleanly and preserves completed-turn stats.
+        thread.update(cx, |thread, cx| {
+            thread
+                .update_session_state(
+                    acp_v2::StateUpdate::Idle(
+                        acp_v2::IdleStateUpdate::new().stop_reason(acp_v2::StopReason::EndTurn),
+                    ),
+                    cx,
+                )
+                .expect("idle");
+            thread
+                .upsert_assistant_message(
+                    acp_v2::AgentMessage::new("msg_2").content(vec!["done".into()]),
+                    cx,
+                )
+                .expect("final message");
+        });
+        cx.run_until_parked();
+        view.read_with(cx, |view, cx| {
+            assert!(!view.generating_indicator_in_list);
+            assert_thread_list_item_count_matches_entries(view, cx);
+            assert!(view.turn_fields.last_turn_duration.is_some());
+        });
+    }
+
+    #[gpui::test]
+    async fn test_removing_in_progress_compaction_restores_generating_indicator(
+        cx: &mut TestAppContext,
+    ) {
+        init_test(cx);
+        let connection = StubAgentConnection::new().with_receipt_submissions(true);
+        let (conversation, cx) =
+            setup_conversation_view(StubAgentServer::new(connection.clone()), cx).await;
+        add_to_workspace(conversation.clone(), cx);
+        let view = active_thread(&conversation, cx);
+        let thread = view.read_with(cx, |view, _| view.thread.clone());
+
+        let rewind_target = ClientUserMessageId::new();
+        thread.update(cx, |thread, cx| {
+            thread
+                .update_session_state(
+                    acp_v2::StateUpdate::Running(acp_v2::RunningStateUpdate::new()),
+                    cx,
+                )
+                .expect("running");
+            thread
+                .upsert_local_user_message(rewind_target.clone(), vec!["hello".into()], cx)
+                .expect("local user message");
+        });
+        cx.run_until_parked();
+        thread.update(cx, |thread, cx| {
+            thread.upsert_context_compaction_update(
+                acp_v2::CompactionUpdate::new("cmp_remove")
+                    .status(acp_v2::CompactionStatus::InProgress),
+                cx,
+            );
+        });
+        cx.run_until_parked();
+        view.read_with(cx, |view, cx| {
+            assert!(!view.generating_indicator_in_list);
+            assert_thread_list_item_count_matches_entries(view, cx);
+        });
+
+        thread.update(cx, |thread, cx| {
+            thread.remove_entries_from(&rewind_target, cx);
+        });
+        cx.run_until_parked();
+        view.read_with(cx, |view, cx| {
+            assert!(
+                view.generating_indicator_in_list,
+                "removing an in-progress compaction while generating must restore the generating indicator"
+            );
+            assert_thread_list_item_count_matches_entries(view, cx);
         });
     }
 

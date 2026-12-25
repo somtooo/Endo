@@ -8010,7 +8010,7 @@ impl ThreadView {
                         })
                         .on_scroll(cx.listener(Self::handle_user_message_scroll))
                         .into_any_element()
-                } else if this.generating_indicator_in_list {
+                } else if this.generating_indicator_in_list && index == entries.len() {
                     let confirmation = this.thread.read(cx).is_waiting_for_confirmation()
                         || this.has_pending_request_elicitation(cx);
                     let rendered = this.render_generating(confirmation, window, cx);
@@ -9483,12 +9483,14 @@ impl ThreadView {
             matches!(thread.status(), ThreadStatus::Generating) && !thread.is_compacting();
 
         if is_generating && !self.generating_indicator_in_list {
-            let entries_count = self.thread.read(cx).entries().len();
-            self.list_state.splice(entries_count..entries_count, 1);
+            let item_count = self.list_state.item_count();
+            self.list_state.splice(item_count..item_count, 1);
             self.generating_indicator_in_list = true;
         } else if !is_generating && self.generating_indicator_in_list {
-            let entries_count = self.thread.read(cx).entries().len();
-            self.list_state.splice(entries_count..entries_count + 1, 0);
+            let item_count = self.list_state.item_count();
+            if item_count > 0 {
+                self.list_state.splice(item_count - 1..item_count, 0);
+            }
             self.generating_indicator_in_list = false;
         }
     }
