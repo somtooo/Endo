@@ -49,10 +49,10 @@ pub(crate) struct OpenCodeSession {
     connection: Weak<OpenCodeConnection>,
     client: OpenCodeClient,
     thread: WeakEntity<AcpThread>,
-    project: Entity<Project>,
     /// Where the session works now. It starts as the folder it opened in and
     /// follows the session when it moves.
     directory: String,
+    move_revision: u64,
     choices: SessionChoices,
     /// The directory's project setup, shared with the other sessions there.
     project_setup: Entity<ProjectSetup>,
@@ -93,6 +93,7 @@ impl OpenCodeSession {
 
     pub(crate) fn set_directory(&mut self, directory: String) {
         self.directory = directory;
+        self.move_revision += 1;
     }
 
     pub(crate) fn directory(&self) -> &str {
@@ -253,6 +254,7 @@ impl OpenCodeSession {
 
     pub(crate) fn resync(&mut self, cx: &mut Context<Self>) -> Task<Result<()>> {
         let generation = self.sync.start_resync();
+        let move_revision = self.move_revision;
         let client = self.client.clone();
         let session_id = self.id.clone();
         let connection = self.connection.clone();
@@ -300,16 +302,16 @@ impl OpenCodeSession {
             }
             // A move missed while the stream was down. Before the snapshot is
             // shown, since its file paths resolve against the session's folder.
-            let moved_to = this.read_with(cx, |this, _| {
-                snapshot
-                    .directory
-                    .clone()
-                    .filter(|directory| *directory != this.directory)
-            })?;
-            if let Some(directory) = moved_to {
+            if let Some(directory) = &snapshot.directory
+                && let Some(connection) = connection.upgrade()
+                && this.read_with(cx, |this, _| this.move_revision == move_revision)?
+            {
+                let moved = this.read_with(cx, |this, _| *directory != this.directory)?;
                 cx.update(|cx| {
-                    if let Some(connection) = connection.upgrade() {
-                        connection.follow_session_move(&session_id, &directory, cx);
+                    if moved {
+                        connection.follow_session_move(&session_id, directory, cx);
+                    } else {
+                        crate::history::sync_history_row_from_directory(&session_id, directory, cx);
                     }
                 });
             }
@@ -541,7 +543,8 @@ impl OpenCodeSession {
         let pending_permissions = self.open_requests.tool_ids_awaiting_permission();
         let activity = connection.activity_by_session();
         let project_setup = self.project_setup.read(cx);
-        let project = self.project.read(cx);
+        let thread = self.thread.upgrade()?;
+        let project = thread.read(cx).project().read(cx);
         let context = translate::TranslateContext {
             tool_call_ids_awaiting_permission: &pending_permissions,
             session_activity: &activity,
@@ -693,8 +696,8 @@ impl OpenCodeSession {
             connection: Rc::downgrade(connection),
             client,
             thread: thread.downgrade(),
-            project: thread.read(cx).project().clone(),
             directory,
+            move_revision: 0,
             sync: ThreadSync::default(),
             shown: ShownMessages::default(),
             upserts: UpsertQueue::default(),
@@ -1636,9 +1639,30 @@ async fn report_file_edits(
         (ExternalEditKind::Created, _) => ExternalEditKind::Created,
         (_, kind) => kind,
     };
-    let buffer = project
-        .update(cx, |project, cx| project.open_local_buffer(&first.path, cx))
-        .await?;
+    let tracked =
+        action_log.read_with(cx, |log, cx| log.find_tracked_local_buffer(&first.path, cx));
+    let (owner, buffer) = if let Some(tracked) = tracked {
+        if kind != ExternalEditKind::Deleted
+            && project.read_with(cx, |project, cx| {
+                project
+                    .project_path_for_absolute_path(&first.path, cx)
+                    .and_then(|path| project.get_open_buffer(&path, cx))
+                    .is_some_and(|buffer| buffer.read(cx).is_dirty())
+            })
+        {
+            log::info!(
+                "Not tracking an edit to {:?}: it has unsaved changes",
+                first.path
+            );
+            return Ok(());
+        }
+        tracked
+    } else {
+        let buffer = project
+            .update(cx, |project, cx| project.open_local_buffer(&first.path, cx))
+            .await?;
+        (project.clone(), buffer)
+    };
     if kind != ExternalEditKind::Deleted {
         // Reloading would lose unsaved changes, and the patch wouldn't apply.
         if buffer.read_with(cx, |buffer, _| buffer.is_dirty()) {
@@ -1655,7 +1679,13 @@ async fn report_file_edits(
             .log_err();
     }
     action_log.update(cx, |action_log, cx| {
-        action_log.buffer_edited_externally(buffer, kind, &|text| revert_edits(edits, text), cx);
+        action_log.buffer_edited_externally(
+            &owner,
+            buffer,
+            kind,
+            &|text| revert_edits(edits, text),
+            cx,
+        );
     });
     Ok(())
 }

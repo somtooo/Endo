@@ -1450,7 +1450,10 @@ impl AgentPanel {
                     }) {
                         Ok(Some((store, reload_task))) => {
                             reload_task.await;
-                            let thread_id = store.read_with(cx, |store, _cx| {
+                            let paths = workspace.read_with(cx, |workspace, cx| {
+                                workspace.project().read(cx).default_path_list(cx)
+                            })?;
+                            let thread_id = store.read_with(cx, |store, cx| {
                                 let primary = info.thread_id.and_then(|tid| store.entry(tid));
                                 let fallback = info.session_id.as_ref().and_then(|sid| {
                                     store.entry_by_session(&acp_v2::SessionId::new(sid.clone()))
@@ -1458,13 +1461,21 @@ impl AgentPanel {
                                 primary
                                     .or(fallback)
                                     .filter(|entry| !entry.archived)
+                                    .filter(|entry| {
+                                        let folders = entry.folder_paths().paths();
+                                        folders.is_empty()
+                                            || folders.iter().any(|path| paths.paths().contains(path))
+                                            || !crate::agent_ui_hooks::find_agent_ui_hooks(
+                                                &entry.agent_id, cx,
+                                            ).is_some_and(|hooks| hooks.supports_session_moves())
+                                    })
                                     .map(|entry| entry.thread_id)
                             });
                             match thread_id {
                                 Some(thread_id) => Some((info, thread_id)),
                                 None => {
                                     log::info!(
-                                        "last active thread is archived or missing, skipping restoration"
+                                        "last active thread moved, was archived or is missing, skipping restoration"
                                     );
                                     None
                                 }
@@ -4263,13 +4274,24 @@ impl AgentPanel {
         let new_work_dirs = self.project.read(cx).default_path_list(cx);
         let new_worktree_paths = self.project.read(cx).worktree_paths(cx);
 
-        if let Some(conversation_view) = self.active_conversation_view() {
-            conversation_view.update(cx, |conversation_view, cx| {
-                conversation_view.set_work_dirs(new_work_dirs.clone(), cx);
-            });
-        }
-
-        for conversation_view in self.retained_threads.values() {
+        let store = ThreadMetadataStore::global(cx);
+        let mut thread_ids = Vec::new();
+        for conversation_view in self.conversation_views() {
+            let view = conversation_view.read(cx);
+            let Some(thread) = view.root_thread(cx) else {
+                // Connecting emits RootThreadUpdated with the session's folders.
+                continue;
+            };
+            let thread = thread.read(cx);
+            if thread.project() != &self.project
+                || store
+                    .read(cx)
+                    .session_path_override(view.thread_id, thread, &new_worktree_paths, cx)
+                    .is_some()
+            {
+                continue;
+            }
+            thread_ids.push(view.thread_id);
             conversation_view.update(cx, |conversation_view, cx| {
                 conversation_view.set_work_dirs(new_work_dirs.clone(), cx);
             });
@@ -4283,12 +4305,8 @@ impl AgentPanel {
         // the project's current worktrees. Without this, threads saved
         // before a worktree was added would have stale paths and not
         // appear under the correct sidebar group.
-        let mut thread_ids: Vec<ThreadId> = self.retained_threads.keys().copied().collect();
-        if let Some(active_id) = self.active_thread_id(cx) {
-            thread_ids.push(active_id);
-        }
         if !thread_ids.is_empty() {
-            ThreadMetadataStore::global(cx).update(cx, |store, cx| {
+            store.update(cx, |store, cx| {
                 store.update_worktree_paths(&thread_ids, new_worktree_paths, cx);
             });
         }
@@ -4377,7 +4395,15 @@ impl AgentPanel {
             .iter()
             .filter(|(_id, view)| {
                 let view = view.read(cx);
-                if view.has_pending_selections() || view.has_saved_input() {
+                if view.has_pending_selections()
+                    || view.has_saved_input()
+                    || view.as_connected().is_some_and(|connected| {
+                        connected
+                            .threads
+                            .values()
+                            .any(|view| view.read(cx).has_queued_messages())
+                    })
+                {
                     return false;
                 }
                 let Some(thread_view) = view.root_thread_view() else {
@@ -4582,6 +4608,15 @@ impl AgentPanel {
         if let Some(store) = ThreadMetadataStore::try_global(cx) {
             store.update(cx, |store, cx| {
                 store.unarchive(thread_id, cx);
+            });
+        }
+
+        if let Some(view) = self.conversation_view_for_id(&thread_id, cx)
+            && let Some(thread) = view.read(cx).root_thread(cx)
+        {
+            view.update(cx, |view, cx| {
+                view.activate_cached_session(&thread, cx);
+                view.take_moved_queues(window, cx);
             });
         }
 
@@ -11794,6 +11829,7 @@ mod tests {
         cx.run_until_parked();
 
         let thread_id = ThreadId::new();
+        let saved_paths = PathList::new(&[PathBuf::from("/destination")]);
         cx.update(|_window, cx| {
             ThreadMetadataStore::global(cx).update(cx, |store, cx| {
                 store.save(
@@ -11806,7 +11842,7 @@ mod tests {
                         updated_at: Utc::now(),
                         created_at: Some(Utc::now()),
                         interacted_at: None,
-                        worktree_paths: WorktreePaths::from_folder_paths(&PathList::default()),
+                        worktree_paths: WorktreePaths::from_folder_paths(&saved_paths),
                         remote_connection: None,
                         archived: false,
                     },
@@ -11825,6 +11861,17 @@ mod tests {
                 AgentThreadSource::AgentPanel,
                 window,
                 cx,
+            );
+            assert!(panel.active_agent_thread(cx).is_none());
+            panel.update_thread_work_dirs(cx);
+            assert_eq!(
+                ThreadMetadataStore::global(cx)
+                    .read(cx)
+                    .entry(thread_id)
+                    .expect("restoring row")
+                    .folder_paths(),
+                &saved_paths,
+                "worktree refresh overwrote the location before the session loaded"
             );
         });
         cx.run_until_parked();

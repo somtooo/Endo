@@ -117,7 +117,7 @@ impl OpenCodeConnection {
                             });
                             cx.set_global(crate::Installed(installed));
                             match &result {
-                                Ok(connection) => history::start(connection.client.clone(), cx),
+                                Ok(connection) => history::start(connection.clone(), cx),
                                 Err(_) if cx.has_global::<SharedConnection>() => {
                                     cx.remove_global::<SharedConnection>();
                                 }
@@ -164,7 +164,7 @@ impl OpenCodeConnection {
         cx.set_global(SharedConnection(Task::ready(connection).shared()));
     }
 
-    fn new(client: OpenCodeClient) -> Rc<Self> {
+    pub(crate) fn new(client: OpenCodeClient) -> Rc<Self> {
         Rc::new_cyclic(|this| Self {
             mcp: mcp::McpForwarder::new(client.clone()),
             client,
@@ -260,6 +260,7 @@ impl OpenCodeConnection {
         self.client.notify_config_reloaded();
         self.mcp.resend_all(cx);
         self.recheck_activity(cx);
+        history::schedule_history_sync(self.clone(), cx);
         for session in self.open_sessions() {
             session.update(cx, |session, cx| session.catch_up_after_reconnect(cx));
         }
@@ -440,6 +441,11 @@ impl OpenCodeConnection {
         session.update(cx, |session, _| {
             session.set_directory(directory.to_string())
         });
+        if let Some(thread) = self.thread(session_id, cx) {
+            thread.update(cx, |thread, cx| {
+                thread.set_work_dirs(PathList::new(&[PathBuf::from(directory)]), cx);
+            });
+        }
         // Commands and skills come from the folder the session works in.
         let project_setup = self.load_project_setup(directory, cx);
         let directory = directory.to_string();
@@ -475,24 +481,34 @@ impl OpenCodeConnection {
     }
 
     /// The open session's thread, which may still be loading. Only
-    /// [`Self::loaded_thread`] may hand it to the UI.
+    /// [`Self::activate_loaded_thread`] may hand it to the UI.
     fn thread(&self, session_id: &str, cx: &App) -> Option<Entity<AcpThread>> {
         self.session(session_id)?.read(cx).thread().upgrade()
     }
 
     /// The open session's thread, once its first load is done. Before that, its
     /// history goes in all at once, which the agent panel can't follow.
-    fn loaded_thread(
+    fn activate_loaded_thread(
         &self,
         session_id: &str,
+        project: &Entity<Project>,
         cx: &mut App,
     ) -> Option<Task<Result<Entity<AcpThread>>>> {
         let session = self.session(session_id)?;
         // Held while waiting, which keeps the session and its load alive.
         let thread = session.read(cx).thread().upgrade()?;
         let first_load = session.update(cx, |session, cx| session.first_load(cx));
-        Some(cx.spawn(async move |_| {
+        let project = project.clone();
+        Some(cx.spawn(async move |cx| {
             first_load.await.map_err(|error| anyhow!("{error:#}"))?;
+            thread.update(cx, |thread, cx| {
+                let directory = session.read(cx).directory();
+                thread.activate_in_project(
+                    project,
+                    &PathList::new(&[PathBuf::from(directory)]),
+                    cx,
+                );
+            });
             Ok(thread)
         }))
     }
@@ -707,10 +723,18 @@ impl OpenCodeConnection {
             // Another window may have opened the same session while this one
             // loaded. Both show that thread: a second one would take over
             // the session's events.
-            if let Some(thread) = cx.update(|cx| self.loaded_thread(&session.id, cx)) {
+            if let Some(thread) =
+                cx.update(|cx| self.activate_loaded_thread(&session.id, &project, cx))
+            {
                 return thread.await;
             }
-            let work_dirs = if work_dirs.paths().is_empty() {
+            let work_dirs = if work_dirs.paths().is_empty()
+                || (!is_new
+                    && !work_dirs
+                        .paths()
+                        .iter()
+                        .any(|root| root.as_path() == std::path::Path::new(&directory)))
+            {
                 PathList::new(&[PathBuf::from(&directory)])
             } else {
                 work_dirs
@@ -863,7 +887,7 @@ impl AgentConnection for OpenCodeConnection {
         _title: Option<SharedString>,
         cx: &mut App,
     ) -> Task<Result<Entity<AcpThread>>> {
-        if let Some(thread) = self.loaded_thread(&session_id.0, cx) {
+        if let Some(thread) = self.activate_loaded_thread(&session_id.0, &project, cx) {
             return thread;
         }
         let client = self.client.clone();
@@ -1396,7 +1420,7 @@ pub(crate) mod thread_sync_tests {
             };
             let client = OpenCodeClient::new(http, &registration).expect("client");
             let connection = OpenCodeConnection::new(client);
-            cx.update(|cx| history::start(connection.client().clone(), cx));
+            cx.update(|cx| history::start(connection.clone(), cx));
             let fs = fs::FakeFs::new(cx.executor());
             fs.insert_tree(DIRECTORY, json!({})).await;
             let project = Project::test(fs, [Path::new(DIRECTORY)], cx).await;
@@ -3185,6 +3209,191 @@ pub(crate) mod thread_sync_tests {
                 vec![OTHER_DIRECTORY.to_string()]
             )
         });
+        thread.read_with(cx, |thread, _| {
+            assert_eq!(
+                thread.work_dirs(),
+                Some(&PathList::new(&[Path::new(OTHER_DIRECTORY)]))
+            );
+        });
+    }
+
+    #[gpui::test]
+    async fn listed_move_updates_cached_session_before_messages_arrive(cx: &mut TestAppContext) {
+        let harness = Harness::new(cx).await;
+        run_session_elsewhere(&harness, cx);
+        let thread = harness.open("ses_tui", cx).await;
+        let held = harness.hold_messages("ses_tui");
+        harness.serve("ses_tui", |session| {
+            session.directory = Some(OTHER_DIRECTORY.into())
+        });
+        cx.update(|cx| harness.connection.catch_up_after_reconnect(cx));
+        cx.run_until_parked();
+        let expected = PathList::new(&[Path::new(OTHER_DIRECTORY)]);
+        assert_eq!(
+            history_row(cx, "ses_tui").expect("row").folder_paths(),
+            &expected
+        );
+        assert_eq!(
+            cx.update(|cx| harness.connection.session_folders("ses_tui", cx)),
+            Some(expected),
+            "cached session lagged behind history"
+        );
+        drop(held);
+        cx.run_until_parked();
+        drop(thread);
+    }
+
+    #[gpui::test]
+    async fn only_a_move_splits_a_multi_root_session(cx: &mut TestAppContext) {
+        let harness = Harness::new(cx).await;
+        run_session_elsewhere(&harness, cx);
+        let roots = PathList::new(&[Path::new("/a"), Path::new(DIRECTORY)]);
+        let mut row = history_row(cx, "ses_tui").expect("row");
+        row.worktree_paths =
+            agent_ui::thread_metadata_store::WorktreePaths::from_folder_paths(&roots);
+        cx.update(|cx| {
+            ThreadMetadataStore::global(cx).update(cx, |store, cx| store.save(row, cx));
+            harness.connection.catch_up_after_reconnect(cx);
+        });
+        cx.run_until_parked();
+        assert_eq!(
+            history_row(cx, "ses_tui").expect("row").folder_paths(),
+            &roots,
+            "passive read split workspace"
+        );
+        let thread = cx
+            .update(|cx| {
+                harness.connection.clone().load_session(
+                    acp::SessionId::new("ses_tui"),
+                    harness.project.clone(),
+                    roots.clone(),
+                    None,
+                    cx,
+                )
+            })
+            .await
+            .expect("resume");
+        thread.read_with(cx, |thread, _| assert_eq!(thread.work_dirs(), Some(&roots)));
+        assert_eq!(
+            history_row(cx, "ses_tui").expect("row").folder_paths(),
+            &roots
+        );
+        harness.send_for(
+            "ses_tui",
+            "session.moved",
+            json!({"location":{"directory":DIRECTORY}}),
+            Durability::Durable,
+            cx,
+        );
+        cx.run_until_parked();
+        assert_eq!(
+            history_row(cx, "ses_tui").expect("row").folder_paths(),
+            &PathList::new(&[Path::new(DIRECTORY)])
+        );
+    }
+
+    #[gpui::test]
+    async fn opening_a_session_repairs_a_stale_nested_location(cx: &mut TestAppContext) {
+        let harness = Harness::new(cx).await;
+        run_session_elsewhere(&harness, cx);
+        let nested = format!("{DIRECTORY}/child");
+        harness.serve("ses_tui", |session| {
+            session.directory = Some(nested.clone())
+        });
+        let thread = harness.open("ses_tui", cx).await;
+        let expected = PathList::new(&[Path::new(&nested)]);
+        assert_eq!(
+            history_row(cx, "ses_tui").expect("row").folder_paths(),
+            &expected
+        );
+        thread.read_with(cx, |thread, _| {
+            assert_eq!(thread.work_dirs(), Some(&expected))
+        });
+    }
+
+    #[gpui::test]
+    async fn reconnect_refreshes_closed_session_locations(cx: &mut TestAppContext) {
+        let harness = Harness::new(cx).await;
+        run_session_elsewhere(&harness, cx);
+        harness
+            .service
+            .lock()
+            .expect("service")
+            .failing
+            .insert("/api/session".into());
+        cx.update(|cx| harness.connection.catch_up_after_reconnect(cx));
+        cx.run_until_parked();
+        assert_eq!(
+            history_row(cx, "ses_tui").expect("history").folder_paths(),
+            &PathList::new(&[Path::new(DIRECTORY)]),
+            "failed refresh changed the last known location"
+        );
+        harness
+            .service
+            .lock()
+            .expect("service")
+            .failing
+            .remove("/api/session");
+        harness.serve("ses_tui", |session| {
+            session.directory = Some(OTHER_DIRECTORY.into())
+        });
+        cx.update(|cx| harness.connection.catch_up_after_reconnect(cx));
+        cx.run_until_parked();
+        assert_eq!(
+            history_row(cx, "ses_tui").expect("history").folder_paths(),
+            &PathList::new(&[Path::new(OTHER_DIRECTORY)]),
+            "closed session did not catch up"
+        );
+    }
+
+    #[gpui::test]
+    async fn a_move_during_history_import_wins(cx: &mut TestAppContext) {
+        let harness = Harness::new(cx).await;
+        run_session_elsewhere(&harness, cx);
+        cx.update(|cx| history::schedule_history_sync(harness.connection.clone(), cx));
+        harness.send_for(
+            "ses_tui",
+            "session.moved",
+            json!({ "location": { "directory": OTHER_DIRECTORY } }),
+            Durability::Durable,
+            cx,
+        );
+        cx.run_until_parked();
+        assert_eq!(
+            history_row(cx, "ses_tui")
+                .expect("imported row")
+                .folder_paths(),
+            &PathList::new(&[Path::new(OTHER_DIRECTORY)]),
+            "history import reverted a move"
+        );
+    }
+
+    #[gpui::test]
+    async fn later_resync_can_recover_a_second_move(cx: &mut TestAppContext) {
+        let harness = Harness::new(cx).await;
+        harness.serve(SESSION, |_| {});
+        let thread = harness.open(SESSION, cx).await;
+        let held = harness.hold_messages(SESSION);
+        cx.update(|cx| harness.connection.catch_up_after_reconnect(cx));
+        cx.run_until_parked();
+        harness.send(
+            "session.moved",
+            json!({ "location": { "directory": OTHER_DIRECTORY } }),
+            Durability::Durable,
+            cx,
+        );
+        harness.serve(SESSION, |session| session.directory = Some("/third".into()));
+        cx.update(|cx| harness.connection.catch_up_after_reconnect(cx));
+        cx.run_until_parked();
+        drop(held);
+        cx.run_until_parked();
+        cx.update(|cx| {
+            assert_eq!(
+                harness.connection.session_folders(SESSION, cx),
+                Some(PathList::new(&[Path::new("/third")])),
+                "earlier buffered move blocked recovery"
+            );
+        });
         drop(thread);
     }
 
@@ -3218,6 +3427,107 @@ pub(crate) mod thread_sync_tests {
             )
         });
         drop(thread);
+    }
+
+    #[gpui::test]
+    async fn moving_into_a_nested_project_preserves_pending_edits(cx: &mut TestAppContext) {
+        let harness = Harness::new(cx).await;
+        let fs = harness
+            .project
+            .read_with(cx, |project, _| project.fs().clone());
+        let child = Path::new("/project/child");
+        let path = child.join("file");
+        fs.create_dir(child).await.expect("child");
+        fs.write(&path, b"before\n").await.expect("original file");
+        let destination = Project::test(fs.clone(), [child], cx).await;
+        harness.serve(SESSION, |session| session.agent = Some("build".into()));
+        let original = harness.open(SESSION, cx).await;
+        let log = original.read_with(cx, |thread, _| thread.action_log().clone());
+        let edit = |id: &str, file: &str, before: &str, after: &str| {
+            assistant(
+                id,
+                json!([{
+                    "type": "tool", "name": "edit", "id": id,
+                    "state": {
+                        "status": "completed", "input": {}, "content": [],
+                        "metadata": {"files": [{
+                            "file": file, "status": "modified",
+                            "patch": format!("Index: {file}\n--- {file}\n+++ {file}\n@@ -1 +1 @@\n-{before}\n+{after}\n")
+                        }]}
+                    }
+                }]),
+            )
+        };
+        fs.write(&path, b"first\n").await.expect("first edit");
+        harness.serve(SESSION, |session| {
+            session.messages = vec![
+                user("msg_1", "edit"),
+                edit("msg_2", "child/file", "before", "first"),
+            ];
+        });
+        let session = harness.connection.session(SESSION).expect("live session");
+        session
+            .update(cx, |session, cx| session.resync(cx))
+            .await
+            .expect("first sync");
+        cx.run_until_parked();
+        let pending =
+            |cx: &mut TestAppContext| log.read_with(cx, |log, cx| log.changed_buffers(cx).count());
+        assert_eq!(pending(cx), 1);
+        harness.serve(SESSION, |session| {
+            session.directory = Some("/project/child".into())
+        });
+        harness.send(
+            "session.moved",
+            json!({"location":{"directory":"/project/child"}}),
+            Durability::Durable,
+            cx,
+        );
+        cx.run_until_parked();
+        original.read_with(cx, |thread, _| {
+            assert_eq!(thread.project(), &harness.project)
+        });
+        original.update(cx, |thread, cx| {
+            thread.set_draft_prompt(Some(vec!["unsent".into()]), cx)
+        });
+        let opened = cx
+            .update(|cx| {
+                harness.connection.clone().load_session(
+                    acp::SessionId::new(SESSION),
+                    destination.clone(),
+                    PathList::new(&[child]),
+                    None,
+                    cx,
+                )
+            })
+            .await
+            .expect("open destination");
+        assert_eq!(opened, original);
+        opened.read_with(cx, |thread, _| {
+            assert_eq!(thread.project(), &destination);
+            assert_eq!(thread.action_log(), &log);
+            assert_eq!(thread.draft_prompt(), Some(["unsent".into()].as_slice()));
+        });
+        assert_eq!(pending(cx), 1);
+        fs.write(&path, b"second\n").await.expect("second edit");
+        harness.serve(SESSION, |session| {
+            session
+                .messages
+                .push(edit("msg_3", "file", "first", "second"));
+        });
+        session
+            .update(cx, |session, cx| session.resync(cx))
+            .await
+            .expect("second sync");
+        cx.run_until_parked();
+        assert_eq!(pending(cx), 1);
+        log.update(cx, |log, cx| log.reject_all_edits(None, cx))
+            .await;
+        cx.run_until_parked();
+        assert_eq!(fs.load(&path).await.expect("rejected"), "before\n");
+        log.update(cx, |log, cx| log.undo_last_reject(cx)).await;
+        cx.run_until_parked();
+        assert_eq!(fs.load(&path).await.expect("restored"), "second\n");
     }
 
     #[gpui::test]
@@ -3360,9 +3670,17 @@ pub(crate) mod thread_sync_tests {
         assert!(!history_row(cx, "ses_tui").expect("a row").archived);
         cx.update(|cx| {
             assert!(
+                !ThreadMetadataStore::global(cx)
+                    .read(cx)
+                    .is_externally_running(&AgentId::new("other"), &acp::SessionId::new("ses_tui"))
+            );
+            assert!(
                 ThreadMetadataStore::global(cx)
                     .read(cx)
-                    .is_externally_running(&acp::SessionId::new("ses_tui"))
+                    .is_externally_running(
+                        &AgentId::new(AGENT_ID),
+                        &acp::SessionId::new("ses_tui")
+                    )
             )
         });
         assert_eq!(

@@ -209,6 +209,7 @@ impl ActiveEntry {
 
 #[derive(Clone, Debug)]
 struct ActiveThreadInfo {
+    thread_id: ThreadId,
     session_id: acp::SessionId,
     title: SharedString,
     status: AgentThreadStatus,
@@ -217,6 +218,21 @@ struct ActiveThreadInfo {
     is_background: bool,
     is_title_generating: bool,
     diff_stats: DiffStats,
+}
+
+impl ActiveThreadInfo {
+    fn priority_for_row(
+        &self,
+        row: &ThreadMetadata,
+        workspace: &Entity<Workspace>,
+        destination: Option<&Entity<Workspace>>,
+    ) -> (bool, bool, bool) {
+        (
+            row.session_id.as_ref() == Some(&self.session_id),
+            destination == Some(workspace),
+            !self.is_background,
+        )
+    }
 }
 
 #[derive(Clone)]
@@ -1645,8 +1661,25 @@ impl Sidebar {
         };
 
         let groups = mw.project_groups(cx);
+        let thread_store = ThreadMetadataStore::global(cx);
+        let mut live_threads: HashMap<_, (&Entity<Workspace>, ActiveThreadInfo)> = HashMap::new();
         let mut live_notified_terminal_ids: HashSet<TerminalId> = HashSet::new();
         for workspace in &workspaces {
+            for info in all_thread_infos_for_workspace(workspace, cx) {
+                // A source panel can retain the same thread after activation.
+                // Only the destination knows whether its view is in front.
+                if let Some((previous, previous_info)) = live_threads.get(&info.thread_id)
+                    && let Some(row) = thread_store.read(cx).entry(info.thread_id)
+                {
+                    let destination = find_workspace_for_thread(mw, row, cx);
+                    if previous_info.priority_for_row(row, previous, destination.as_ref())
+                        >= info.priority_for_row(row, workspace, destination.as_ref())
+                    {
+                        continue;
+                    }
+                }
+                live_threads.insert(info.thread_id, (workspace, info));
+            }
             if let Some(agent_panel) = workspace.read(cx).panel::<AgentPanel>(cx) {
                 live_notified_terminal_ids.extend(
                     agent_panel
@@ -1804,127 +1837,105 @@ impl Sidebar {
                 .as_ref()
                 .is_some_and(|active| group_workspaces.contains(active));
 
-            // Collect live thread infos from all workspaces in this group.
-            let live_infos = group_workspaces
-                .iter()
-                .flat_map(|ws| all_thread_infos_for_workspace(ws, cx));
-
             let mut threads: Vec<Arc<ThreadEntry>> = Vec::new();
             let mut has_running_threads = false;
             let mut waiting_thread_count: usize = 0;
+            let mut has_stored_thread_rows = false;
+            let mut collapsed_notification = false;
             let group_host = group_key.host();
+            let store = thread_store.read(cx);
+
+            let make_thread_entry =
+                |row: ThreadMetadata, workspace: ThreadEntryWorkspace| -> Arc<ThreadEntry> {
+                    let (icon, icon_from_external_svg) = resolve_agent_icon(&row.agent_id);
+                    let worktrees =
+                        worktree_info_from_thread_paths(&row.worktree_paths, &branch_by_path);
+                    // Start drafts as `WithContent`; the post-processing
+                    // pass below downgrades them to `Empty` if no draft
+                    // label can be derived.
+                    let draft = row.is_draft().then_some(DraftKind::WithContent);
+                    Arc::new(ThreadEntry {
+                        metadata: row,
+                        icon,
+                        icon_from_external_svg,
+                        status: AgentThreadStatus::default(),
+                        workspace,
+                        is_live: false,
+                        is_background: false,
+                        is_title_generating: false,
+                        draft,
+                        highlight_positions: Vec::new(),
+                        worktrees,
+                        diff_stats: DiffStats::default(),
+                    })
+                };
+
+            // A panel may still hold a moved thread. Use the same rows for
+            // placement and activity, even when the group is collapsed.
+            let rows = store
+                .entries_for_main_worktree_path(group_key.path_list(), group_host)
+                .chain(store.entries_for_path(group_key.path_list(), group_host))
+                .chain(
+                    workspace_by_path_list
+                        .keys()
+                        .filter(|paths| !paths.paths().is_empty())
+                        .chain(&linked_worktree_path_lists)
+                        .flat_map(|paths| store.entries_for_path(paths, group_host)),
+                );
+            for row in rows {
+                if !seen_thread_ids.insert(row.thread_id) {
+                    continue;
+                }
+                let workspace = resolve_workspace(row.folder_paths());
+                let info = live_threads
+                    .get(&row.thread_id)
+                    .map(|(_, info)| info)
+                    .filter(|info| row.session_id.as_ref() == Some(&info.session_id));
+                let external = info.is_none()
+                    && row
+                        .session_id
+                        .as_ref()
+                        .is_some_and(|id| store.is_externally_running(&row.agent_id, id));
+                has_running_threads |=
+                    external || info.is_some_and(|info| info.status == AgentThreadStatus::Running);
+                if let Some(info) = info {
+                    if info.status == AgentThreadStatus::WaitingForConfirmation {
+                        waiting_thread_count += 1;
+                    }
+                    new_live_statuses.insert(info.session_id.clone(), (info.status, row.thread_id));
+                    if !should_load_threads
+                        && info.status == AgentThreadStatus::Completed
+                        && old_statuses
+                            .get(&info.session_id)
+                            .is_some_and(|(status, _)| *status == AgentThreadStatus::Running)
+                    {
+                        notified_threads.insert(row.thread_id);
+                    }
+                }
+                if !should_load_threads {
+                    current_thread_ids.insert(row.thread_id);
+                    collapsed_notification |= notified_threads.contains(&row.thread_id);
+                    has_stored_thread_rows |=
+                        thread_metadata_would_render_sidebar_row(row, &workspace, cx);
+                    continue;
+                }
+                let mut thread = make_thread_entry(row.clone(), workspace);
+                if let Some(info) = info {
+                    Arc::make_mut(&mut thread).apply_active_info(info);
+                } else if external {
+                    Arc::make_mut(&mut thread).status = AgentThreadStatus::Running;
+                }
+                threads.push(thread);
+            }
+            for (workspace, info) in live_threads.values() {
+                if group_workspaces.contains(workspace) && store.entry(info.thread_id).is_none() {
+                    has_running_threads |= info.status == AgentThreadStatus::Running;
+                    waiting_thread_count +=
+                        usize::from(info.status == AgentThreadStatus::WaitingForConfirmation);
+                }
+            }
 
             if should_load_threads {
-                let thread_store = ThreadMetadataStore::global(cx);
-
-                let make_thread_entry =
-                    |row: ThreadMetadata, workspace: ThreadEntryWorkspace| -> Arc<ThreadEntry> {
-                        let (icon, icon_from_external_svg) = resolve_agent_icon(&row.agent_id);
-                        let worktrees =
-                            worktree_info_from_thread_paths(&row.worktree_paths, &branch_by_path);
-                        // Start drafts as `WithContent`; the post-processing
-                        // pass below downgrades them to `Empty` if no draft
-                        // label can be derived.
-                        let draft = row.is_draft().then_some(DraftKind::WithContent);
-                        Arc::new(ThreadEntry {
-                            metadata: row,
-                            icon,
-                            icon_from_external_svg,
-                            status: AgentThreadStatus::default(),
-                            workspace,
-                            is_live: false,
-                            is_background: false,
-                            is_title_generating: false,
-                            draft,
-                            highlight_positions: Vec::new(),
-                            worktrees,
-                            diff_stats: DiffStats::default(),
-                        })
-                    };
-
-                // Main code path: one query per group via main_worktree_paths.
-                // The main_worktree_paths column is set on all new threads and
-                // points to the group's canonical paths regardless of which
-                // linked worktree the thread was opened in.
-                for row in thread_store
-                    .read(cx)
-                    .entries_for_main_worktree_path(group_key.path_list(), group_host)
-                    .cloned()
-                {
-                    if !seen_thread_ids.insert(row.thread_id) {
-                        continue;
-                    }
-                    let workspace = resolve_workspace(row.folder_paths());
-                    threads.push(make_thread_entry(row, workspace));
-                }
-
-                // Legacy threads did not have `main_worktree_paths` populated, so they
-                // must be queried by their `folder_paths`.
-
-                // Load any legacy threads for the main worktrees of this project group.
-                for row in thread_store
-                    .read(cx)
-                    .entries_for_path(group_key.path_list(), group_host)
-                    .cloned()
-                {
-                    if !seen_thread_ids.insert(row.thread_id) {
-                        continue;
-                    }
-                    let workspace = resolve_workspace(row.folder_paths());
-                    threads.push(make_thread_entry(row, workspace));
-                }
-
-                // Also surface any thread whose `folder_paths` equals
-                // one of this group's open workspaces' root paths.
-                // The three lookups above can all miss when the
-                // thread's stored `main_worktree_paths` disagree with
-                // the group key (for example, a stale row whose main
-                // paths equal its folder paths for a linked-worktree
-                // workspace). The thread will be rewritten into the
-                // correct shape the next time `handle_conversation_event`
-                // fires, but until then the sidebar should still show
-                // it under the group whose workspace it actually
-                // belongs to.
-                for ws in group_workspaces {
-                    let ws_paths = workspace_path_list(ws, cx);
-                    if ws_paths.paths().is_empty() {
-                        continue;
-                    }
-                    for row in thread_store
-                        .read(cx)
-                        .entries_for_path(&ws_paths, group_host)
-                        .cloned()
-                    {
-                        if !seen_thread_ids.insert(row.thread_id) {
-                            continue;
-                        }
-                        threads.push(make_thread_entry(
-                            row,
-                            ThreadEntryWorkspace::Open(ws.clone()),
-                        ));
-                    }
-                }
-
-                // Load any legacy threads for any single linked worktree of this project group.
-                for worktree_path_list in &linked_worktree_path_lists {
-                    for row in thread_store
-                        .read(cx)
-                        .entries_for_path(worktree_path_list, group_host)
-                        .cloned()
-                    {
-                        if !seen_thread_ids.insert(row.thread_id) {
-                            continue;
-                        }
-                        threads.push(make_thread_entry(
-                            row,
-                            ThreadEntryWorkspace::Closed {
-                                folder_paths: worktree_path_list.clone(),
-                                project_group_key: group_key.clone(),
-                            },
-                        ));
-                    }
-                }
-
                 for thread in &mut threads {
                     if thread.draft.is_none() {
                         continue;
@@ -1958,35 +1969,7 @@ impl Sidebar {
                     Some(thread.metadata.thread_id) == active_panel_thread_id
                 });
 
-                // Build a lookup from live_infos and compute running/waiting
-                // counts in a single pass.
-                let mut live_info_by_session: HashMap<acp::SessionId, ActiveThreadInfo> =
-                    HashMap::new();
-                for info in live_infos {
-                    if info.status == AgentThreadStatus::Running {
-                        has_running_threads = true;
-                    }
-                    if info.status == AgentThreadStatus::WaitingForConfirmation {
-                        waiting_thread_count += 1;
-                    }
-                    live_info_by_session.insert(info.session_id.clone(), info);
-                }
-
-                // Merge live info into threads and update notification state
-                // in a single pass.
-                for thread in &mut threads {
-                    if let Some(session_id) = thread.metadata.session_id.clone() {
-                        if let Some(info) = live_info_by_session.get(&session_id) {
-                            let status = info.status;
-                            let thread_id = thread.metadata.thread_id;
-                            Arc::make_mut(thread).apply_active_info(info);
-                            new_live_statuses.insert(session_id, (status, thread_id));
-                        } else if thread_store.read(cx).is_externally_running(&session_id) {
-                            Arc::make_mut(thread).status = AgentThreadStatus::Running;
-                            has_running_threads = true;
-                        }
-                    }
-
+                for thread in &threads {
                     let session_id = &thread.metadata.session_id;
                     let is_active_thread = self.active_entry.as_ref().is_some_and(|entry| {
                         entry.is_active_thread(&thread.metadata.thread_id)
@@ -2015,61 +1998,13 @@ impl Sidebar {
                     let b_time = Self::thread_display_time(&b.metadata);
                     b_time.cmp(&a_time)
                 });
-            } else {
-                for info in live_infos {
-                    if info.status == AgentThreadStatus::Running {
-                        has_running_threads = true;
-                    }
-                    if info.status == AgentThreadStatus::WaitingForConfirmation {
-                        waiting_thread_count += 1;
-                    }
-                    // Resolve the thread_id for this session so we can
-                    // track its status and detect transitions even while
-                    // the group is collapsed.
-                    let thread_id = old_statuses
-                        .get(&info.session_id)
-                        .map(|(_, tid)| *tid)
-                        .or_else(|| {
-                            ThreadMetadataStore::global(cx)
-                                .read(cx)
-                                .entry_by_session(&info.session_id)
-                                .map(|m| m.thread_id)
-                        });
-
-                    if let Some(thread_id) = thread_id {
-                        let old_status = old_statuses.get(&info.session_id).map(|(s, _)| *s);
-                        new_live_statuses.insert(info.session_id.clone(), (info.status, thread_id));
-                        if info.status == AgentThreadStatus::Completed
-                            && old_status == Some(AgentThreadStatus::Running)
-                        {
-                            notified_threads.insert(thread_id);
-                        }
-                    }
-                }
-
-                if is_active
-                    && let Some(ActiveEntry::Thread { thread_id, .. }) = self.active_entry.as_ref()
-                {
-                    notified_threads.remove(thread_id);
-                }
+            } else if is_active
+                && let Some(ActiveEntry::Thread { thread_id, .. }) = self.active_entry.as_ref()
+            {
+                notified_threads.remove(thread_id);
             }
 
             let has_visible_rows = !threads.is_empty() || !terminals.is_empty();
-            let has_stored_thread_rows = !should_load_threads && !has_visible_rows && {
-                let store = ThreadMetadataStore::global(cx).read(cx);
-                store
-                    .entries_for_main_worktree_path(group_key.path_list(), group_host)
-                    .any(|metadata| {
-                        let workspace = resolve_workspace(metadata.folder_paths());
-                        thread_metadata_would_render_sidebar_row(metadata, &workspace, cx)
-                    })
-                    || store
-                        .entries_for_path(group_key.path_list(), group_host)
-                        .any(|metadata| {
-                            let workspace = resolve_workspace(metadata.folder_paths());
-                            thread_metadata_would_render_sidebar_row(metadata, &workspace, cx)
-                        })
-            };
             let has_threads = has_visible_rows || has_stored_thread_rows;
 
             if !query.is_empty() {
@@ -2165,27 +2100,10 @@ impl Sidebar {
                     .iter()
                     .any(|t| notified_terminals.contains(&t.metadata.terminal_id));
 
-                // When collapsed, threads aren't loaded into `threads`, so we
-                // query the store for thread IDs to check notifications and
-                // to prevent the retain below from purging them.
-                let has_thread_notifications = if threads.is_empty() && !notified_threads.is_empty()
-                {
-                    let thread_store = ThreadMetadataStore::global(cx);
-                    let store = thread_store.read(cx);
-                    let group_thread_ids = store
-                        .entries_for_main_worktree_path(group_key.path_list(), group_host)
-                        .chain(store.entries_for_path(group_key.path_list(), group_host))
-                        .map(|m| m.thread_id)
-                        .collect::<HashSet<_>>();
-                    current_thread_ids.extend(group_thread_ids.iter());
-                    group_thread_ids
+                let has_thread_notifications = collapsed_notification
+                    || threads
                         .iter()
-                        .any(|id| notified_threads.contains(id))
-                } else {
-                    threads
-                        .iter()
-                        .any(|t| notified_threads.contains(&t.metadata.thread_id))
-                };
+                        .any(|t| notified_threads.contains(&t.metadata.thread_id));
 
                 project_header_indices.push(entries.len());
                 entries.push(ListEntry::ProjectHeader {
@@ -4253,7 +4171,20 @@ impl Sidebar {
             return;
         };
 
-        if self.is_thread_active_in_workspace(&metadata.thread_id, workspace, cx) {
+        if self.is_thread_active_in_workspace(&metadata.thread_id, workspace, cx)
+            && workspace
+                .read(cx)
+                .panel::<AgentPanel>(cx)
+                .and_then(|panel| panel.read(cx).active_agent_thread(cx))
+                .is_none_or(|thread| thread.read(cx).project() == workspace.read(cx).project())
+        {
+            if let Some(view) = workspace
+                .read(cx)
+                .panel::<AgentPanel>(cx)
+                .and_then(|panel| panel.read(cx).active_conversation_view().cloned())
+            {
+                view.update(cx, |view, cx| view.take_moved_queues(window, cx));
+            }
             workspace.update(cx, |workspace, cx| {
                 workspace.focus_panel::<AgentPanel>(window, cx);
             });
@@ -8529,6 +8460,7 @@ fn all_thread_infos_for_workspace(
             let diff_stats = thread.action_log().read(cx).diff_stats(cx);
 
             Some(ActiveThreadInfo {
+                thread_id: conversation_thread_id,
                 session_id,
                 title,
                 status,

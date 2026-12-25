@@ -6,7 +6,7 @@
 //! on every connect.
 
 use crate::client::OpenCodeClient;
-use crate::connection::AGENT_ID;
+use crate::connection::{AGENT_ID, OpenCodeConnection};
 use crate::types::SessionInfo;
 use acp_thread::AgentSessionInfo;
 use agent_client_protocol::v2::schema as acp;
@@ -19,6 +19,7 @@ use collections::HashMap;
 use gpui::{App, AsyncApp, Global, SharedString, TaskExt as _};
 use project::AgentId;
 use std::path::PathBuf;
+use std::rc::Rc;
 use util::ResultExt as _;
 use util::path_list::PathList;
 
@@ -33,13 +34,22 @@ struct ServerArchiveState {
 
 impl Global for ServerArchiveState {}
 
-pub(crate) fn start(client: OpenCodeClient, cx: &mut App) {
+#[derive(Default)]
+struct HistorySyncState {
+    task: Option<gpui::Task<()>>,
+    imported: bool,
+    moves: Option<HashMap<String, String>>,
+}
+
+impl Global for HistorySyncState {}
+
+pub(crate) fn start(connection: Rc<OpenCodeConnection>, cx: &mut App) {
     if !cx.has_global::<ServerArchiveState>() {
         cx.set_global(ServerArchiveState::default());
     }
     let store = ThreadMetadataStore::global(cx);
     cx.subscribe(&store, {
-        let client = client.clone();
+        let client = connection.client().clone();
         move |store, event, cx| {
             let (thread_id, state) = match event {
                 ThreadMetadataStoreEvent::ThreadArchived(thread_id) => {
@@ -87,18 +97,66 @@ pub(crate) fn start(client: OpenCodeClient, cx: &mut App) {
         }
     })
     .detach();
-    cx.spawn(async move |cx| sync_all(&client, cx).await.log_err())
-        .detach();
+    schedule_history_sync(connection, cx);
 }
 
-async fn sync_all(client: &OpenCodeClient, cx: &mut AsyncApp) -> Result<()> {
+pub(crate) fn schedule_history_sync(connection: Rc<OpenCodeConnection>, cx: &mut App) {
+    let import = !cx.default_global::<HistorySyncState>().imported;
+    let task = cx.spawn(async move |cx| {
+        let result = sync_history(&connection, import, cx).await;
+        cx.update(|cx| {
+            let refresh = cx.global_mut::<HistorySyncState>();
+            refresh.moves = None;
+            refresh.imported |= result.is_ok();
+        });
+        result.log_err();
+    });
+    let refresh = cx.global_mut::<HistorySyncState>();
+    refresh.task = Some(task);
+    refresh.moves = Some(HashMap::default());
+}
+
+async fn sync_history(
+    connection: &Rc<OpenCodeConnection>,
+    import: bool,
+    cx: &mut AsyncApp,
+) -> Result<()> {
     let store = cx.update(|cx| ThreadMetadataStore::global(cx));
     let reload = cx.update(|cx| store.read(cx).reload_task());
     reload.await;
 
-    let sessions = client.list_all_sessions(MAX_SYNCED_SESSIONS).await?;
+    let mut sessions = connection
+        .client()
+        .list_all_sessions(MAX_SYNCED_SESSIONS)
+        .await?;
 
     cx.update(|cx| {
+        // A move can arrive after its page was fetched, even before the
+        // session has a row to update.
+        if let Some(moves) = cx.default_global::<HistorySyncState>().moves.take() {
+            for session in &mut sessions {
+                if let Some(directory) = moves.get(&session.id) {
+                    session.location = Some(crate::types::Location {
+                        directory: directory.clone(),
+                    });
+                }
+            }
+        }
+        for session in &sessions {
+            if let Some(location) = &session.location {
+                if connection
+                    .session(&session.id)
+                    .is_some_and(|open| open.read(cx).directory() != location.directory)
+                {
+                    connection.follow_session_move(&session.id, &location.directory, cx);
+                } else {
+                    sync_history_row_from_directory(&session.id, &location.directory, cx);
+                }
+            }
+        }
+        if !import {
+            return;
+        }
         let (rows, unused_rows): (Vec<ThreadMetadata>, Vec<ThreadId>) = {
             let store = store.read(cx);
             // Rows earlier syncs added before unused sessions were skipped.
@@ -142,9 +200,6 @@ async fn sync_all(client: &OpenCodeClient, cx: &mut AsyncApp) -> Result<()> {
             }
             if let Some(title) = &session.title {
                 rename_history_row(&session.id, title, cx);
-            }
-            if let Some(location) = &session.location {
-                move_history_row(&session.id, &location.directory, cx);
             }
         }
         store.update(cx, |store, cx| {
@@ -196,9 +251,24 @@ pub(crate) fn rename_history_row(session_id: &str, title: &str, cx: &mut App) {
     }
 }
 
+pub(crate) fn sync_history_row_from_directory(session_id: &str, directory: &str, cx: &mut App) {
+    // A session in a multi-root workspace runs in just one of its folders.
+    // Only an actual move should split it out into a single-root project.
+    let store = ThreadMetadataStore::global(cx);
+    if row_for(store.read(cx), session_id)
+        .is_some_and(|row| row.references_folder_path(std::path::Path::new(directory)))
+    {
+        return;
+    }
+    move_history_row(session_id, directory, cx);
+}
+
 /// Moves an OpenCode D row to the folder its session moved to, so the sidebar
 /// lists it under that project.
 pub(crate) fn move_history_row(session_id: &str, directory: &str, cx: &mut App) {
+    if let Some(moves) = &mut cx.default_global::<HistorySyncState>().moves {
+        moves.insert(session_id.to_owned(), directory.to_owned());
+    }
     let store = ThreadMetadataStore::global(cx);
     let folder_paths = PathList::new(&[PathBuf::from(directory)]);
     let moved = row_for(store.read(cx), session_id)
@@ -265,7 +335,12 @@ pub(crate) fn mark_session_running(
 ) {
     let store = ThreadMetadataStore::global(cx);
     store.update(cx, |store, cx| {
-        store.set_externally_running(acp::SessionId::new(session_id), running, cx)
+        store.set_externally_running(
+            AgentId::new(AGENT_ID),
+            acp::SessionId::new(session_id),
+            running,
+            cx,
+        )
     });
     if !running {
         return;
@@ -394,8 +469,8 @@ mod tests {
         harness.serve("ses_archived", |session| session.archived = Some(1));
         harness.serve("ses_listed", |_| {});
         harness.serve("ses_unused", |session| session.unused = true);
-        let client = harness.connection.client().clone();
-        cx.spawn(async move |mut cx| sync_all(&client, &mut cx).await)
+        let connection = harness.connection.clone();
+        cx.spawn(async move |mut cx| sync_history(&connection, true, &mut cx).await)
             .await
             .expect("history sync");
 
@@ -417,8 +492,8 @@ mod tests {
         let harness = Harness::new(cx).await;
         harness.serve("ses_archived", |session| session.archived = Some(1));
         harness.serve("ses_listed", |_| {});
-        let client = harness.connection.client().clone();
-        cx.spawn(async move |mut cx| sync_all(&client, &mut cx).await)
+        let connection = harness.connection.clone();
+        cx.spawn(async move |mut cx| sync_history(&connection, true, &mut cx).await)
             .await
             .expect("history sync");
         cx.update(|cx| {
@@ -434,8 +509,8 @@ mod tests {
                 .collect();
             store.update(cx, |store, cx| store.save_all(rows, cx));
         });
-        let client = harness.connection.client().clone();
-        cx.spawn(async move |mut cx| sync_all(&client, &mut cx).await)
+        let connection = harness.connection.clone();
+        cx.spawn(async move |mut cx| sync_history(&connection, true, &mut cx).await)
             .await
             .expect("history sync");
 
@@ -457,8 +532,8 @@ mod tests {
         let harness = Harness::new(cx).await;
         harness.serve("ses_shared", |_| {});
         let sync = |cx: &mut TestAppContext| {
-            let client = harness.connection.client().clone();
-            cx.spawn(async move |mut cx| sync_all(&client, &mut cx).await)
+            let connection = harness.connection.clone();
+            cx.spawn(async move |mut cx| sync_history(&connection, true, &mut cx).await)
         };
         sync(cx).await.expect("history sync");
         // OpenCode's ACP agent opened the same session. Saved last, its row is
@@ -534,7 +609,7 @@ mod tests {
             password: String::new(),
         };
         let client = OpenCodeClient::new(http, &registration).expect("client");
-        cx.update(|cx| start(client.clone(), cx));
+        cx.update(|cx| start(OpenCodeConnection::new(client.clone()), cx));
         cx.run_until_parked();
         let session: SessionInfo = serde_json::from_value(serde_json::json!({
             "id": "ses_listed", "title": "Test", "location": {"directory": "/project"}

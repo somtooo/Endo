@@ -85,6 +85,11 @@ pub trait AgentUiHooks {
         None
     }
 
+    /// Whether a saved session can leave a workspace while its panel is closed.
+    fn supports_session_moves(&self) -> bool {
+        false
+    }
+
     /// Gives the folders a session works in, for agents whose sessions can
     /// move to another folder than the project the thread is open in.
     fn session_folders(
