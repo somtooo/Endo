@@ -115,6 +115,13 @@ struct QueuedMessageRecovery {
     tracked_buffers: Vec<Entity<Buffer>>,
 }
 
+// The same session can have editors in different windows. Keep only weak
+// handles so closing a panel still releases its editors.
+#[derive(Default)]
+struct SessionViews(Vec<WeakEntity<ThreadView>>);
+
+impl gpui::Global for SessionViews {}
+
 pub(super) struct SavedSubmission {
     pub content: Arc<[acp_v2::ContentBlock]>,
     pub state: SubmissionState,
@@ -887,6 +894,9 @@ pub struct ThreadView {
     pub thinking_effort_menu_handle: PopoverMenuHandle<ContextMenu>,
     pub fast_mode_menu_handle: PopoverMenuHandle<ContextMenu>,
     pub project: WeakEntity<Project>,
+    // Opening a mention can show a thread in a different workspace
+    // without changing which project the thread belongs to.
+    session_project: WeakEntity<Project>,
     /// Cache + worktree snapshot for resolving paths in markdown code spans.
     /// Cloned from the parent `ConversationView` so the cache is shared and the
     /// snapshot stays in sync via the parent's project-event subscription.
@@ -1058,6 +1068,78 @@ pub fn open_markdown_in_workspace(
 }
 
 impl ThreadView {
+    pub(super) fn register_session_view(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.supports_session_moves(cx) {
+            return;
+        }
+        let view = cx.weak_entity();
+        let views = &mut cx.default_global::<SessionViews>().0;
+        views.retain(|view| view.upgrade().is_some());
+        views.push(view);
+        self.take_moved_queue(window, cx);
+    }
+
+    fn supports_session_moves(&self, cx: &App) -> bool {
+        find_agent_ui_hooks(&self.thread.read(cx).connection().agent_id(), cx)
+            .is_some_and(|hooks| hooks.supports_session_moves())
+    }
+
+    fn session_moved_away(&self, cx: &App) -> bool {
+        self.session_project != self.thread.read(cx).project().downgrade()
+            && self.supports_session_moves(cx)
+    }
+
+    pub(super) fn take_moved_queue(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.project != self.thread.read(cx).project().downgrade()
+            || !self.supports_session_moves(cx)
+        {
+            return;
+        }
+        self.session_project = self.project.clone();
+        let sources = cx.default_global::<SessionViews>().0.clone();
+        for source in sources {
+            if source == cx.weak_entity() {
+                continue;
+            }
+            let Some(source) = source.upgrade() else {
+                continue;
+            };
+            let view = source.read(cx);
+            if view.thread != self.thread
+                || view.session_project == self.session_project
+                || !view.has_queued_messages()
+            {
+                continue;
+            }
+            source.update(cx, |view, cx| {
+                view.message_queue.pause();
+                view.sync_agent_steer(cx);
+                cx.notify();
+            });
+            // A steering request can still be accepted while cancellation
+            // is in flight. Wait before copying anything it might consume.
+            if let Some(handoff) = &source.read(cx).steer_handoff {
+                let settled = handoff.settled.clone();
+                cx.spawn_in(window, async move |this, cx| {
+                    settled.await;
+                    this.update_in(cx, |view, window, cx| view.take_moved_queue(window, cx))
+                        .log_err();
+                    drop(source);
+                })
+                .detach();
+                continue;
+            }
+            let queued = source.read(cx).snapshot_queue(cx);
+            self.restore_queue(&queued, window, cx);
+            source.update(cx, |view, cx| {
+                while let Some(id) = view.message_queue.first_id() {
+                    view.message_queue.remove(id);
+                }
+                cx.notify();
+            });
+        }
+    }
+
     pub(super) fn snapshot_recovery(&self, cx: &App) -> Option<ThreadRecovery> {
         let thread = self.thread.read(cx);
         if !thread.uses_reported_activity() || !thread.is_observation_closed() {
@@ -1084,22 +1166,25 @@ impl ThreadView {
                 })
                 .collect(),
             draft,
-            queued: self
-                .message_queue
-                .iter()
-                .map(|entry| {
-                    let editor = entry.editor.read(cx);
-                    QueuedMessageRecovery {
-                        content: if editor.editor().read(cx).read_only(cx) {
-                            entry.content.clone()
-                        } else {
-                            editor.draft_content_blocks_snapshot(cx)
-                        },
-                        tracked_buffers: entry.tracked_buffers.clone(),
-                    }
-                })
-                .collect(),
+            queued: self.snapshot_queue(cx),
         })
+    }
+
+    fn snapshot_queue(&self, cx: &App) -> Vec<QueuedMessageRecovery> {
+        self.message_queue
+            .iter()
+            .map(|entry| {
+                let editor = entry.editor.read(cx);
+                QueuedMessageRecovery {
+                    content: if editor.editor().read(cx).read_only(cx) {
+                        entry.content.clone()
+                    } else {
+                        editor.draft_content_blocks_snapshot(cx)
+                    },
+                    tracked_buffers: entry.tracked_buffers.clone(),
+                }
+            })
+            .collect()
     }
 
     pub(super) fn restore_recovery(
@@ -1108,8 +1193,17 @@ impl ThreadView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        for queued in &recovery.queued {
-            self.add_to_queue(
+        self.restore_queue(&recovery.queued, window, cx);
+    }
+
+    fn restore_queue(
+        &mut self,
+        messages: &[QueuedMessageRecovery],
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        for queued in messages {
+            self.append_queue_editor(
                 queued.content.clone(),
                 queued.tracked_buffers.clone(),
                 window,
@@ -1117,6 +1211,8 @@ impl ThreadView {
             );
         }
         self.message_queue.pause();
+        self.sync_queue_steering(cx);
+        cx.notify();
     }
 
     pub(crate) fn new(
@@ -1432,6 +1528,7 @@ impl ThreadView {
             session_id,
             parent_session_id,
             focus_handle: cx.focus_handle(),
+            session_project: thread.read(cx).project().downgrade(),
             thread,
             conversation,
             server_view,
@@ -3126,6 +3223,18 @@ impl ThreadView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.append_queue_editor(content, tracked_buffers, window, cx);
+        self.sync_queue_steering(cx);
+        cx.notify();
+    }
+
+    fn append_queue_editor(
+        &mut self,
+        content: Vec<acp_v2::ContentBlock>,
+        tracked_buffers: Vec<Entity<Buffer>>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         // The ID must be allocated up front so the editor event subscription
         // can capture it before the entry (which owns the subscription) exists.
         let id = self.message_queue.next_id();
@@ -3163,8 +3272,6 @@ impl ThreadView {
             editor,
             _subscription: subscription,
         });
-        self.sync_queue_steering(cx);
-        cx.notify();
     }
 
     fn handle_queue_editor_event(
@@ -3292,6 +3399,11 @@ impl ThreadView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
+        if self.session_moved_away(cx) {
+            self.message_queue.pause();
+            self.sync_agent_steer(cx);
+            return false;
+        }
         if self.thread.read(cx).foreground_activity() != ForegroundActivity::Idle
             || self.is_loading_contents
         {
@@ -15642,6 +15754,7 @@ impl ThreadView {
             .first()
             .filter(|entry| {
                 entry.steer
+                    && !self.session_moved_away(cx)
                     && thread.status() == ThreadStatus::Generating
                     && !self.message_queue.is_paused()
                     && steering.can_steer(&entry.content, cx)

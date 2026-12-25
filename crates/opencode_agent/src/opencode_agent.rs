@@ -179,6 +179,10 @@ impl AgentUiHooks for OpenCodeUiHooks {
             .background_work()
     }
 
+    fn supports_session_moves(&self) -> bool {
+        true
+    }
+
     fn session_folders(
         &self,
         connection: &Rc<dyn AgentConnection>,

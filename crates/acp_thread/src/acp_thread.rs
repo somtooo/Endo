@@ -4420,6 +4420,42 @@ impl AcpThread {
         &self.project
     }
 
+    pub fn activate_in_project(
+        &mut self,
+        project: Entity<Project>,
+        folders: &PathList,
+        cx: &mut Context<Self>,
+    ) {
+        if self.project == project {
+            return;
+        }
+        let roots = project.read(cx).default_path_list(cx);
+        if folders.paths().is_empty()
+            || !folders
+                .paths()
+                .iter()
+                .all(|folder| roots.paths().contains(folder))
+        {
+            return;
+        }
+        self.set_project_recursively(project, cx);
+        self.set_work_dirs(roots, cx);
+    }
+
+    fn set_project_recursively(&mut self, project: Entity<Project>, cx: &mut Context<Self>) {
+        // Views and diff tabs observe the same log for the lifetime of the
+        // conversation. Only future buffer opens follow the new project.
+        self.action_log
+            .update(cx, |log, _| log.set_project(project.clone()));
+        for child in self.subagents.values() {
+            child.update(cx, |child, cx| {
+                child.set_project_recursively(project.clone(), cx)
+            });
+        }
+        self.project = project;
+        cx.notify();
+    }
+
     pub fn title(&self) -> Option<SharedString> {
         self.session_info
             .title

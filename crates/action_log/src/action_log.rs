@@ -20,6 +20,7 @@ use util::{RangeExt, ResultExt as _};
 /// Stores undo information for a single buffer's rejected edits
 #[derive(Clone)]
 pub struct PerBufferUndo {
+    project: Entity<Project>,
     pub buffer: WeakEntity<Buffer>,
     pub edits_to_restore: Vec<(Range<Anchor>, String)>,
     pub status: UndoBufferStatus,
@@ -84,6 +85,29 @@ impl ActionLog {
         &self.project
     }
 
+    /// Existing buffers still belong to the project that opened them.
+    pub fn set_project(&mut self, project: Entity<Project>) {
+        self.project = project;
+    }
+
+    /// A parent project and a nested workspace can open the same file as
+    /// different buffers. Rejecting both would race two writes to one file.
+    pub fn find_tracked_local_buffer(
+        &self,
+        path: &Path,
+        cx: &App,
+    ) -> Option<(Entity<Project>, Entity<Buffer>)> {
+        if let Some(parent) = &self.linked_action_log
+            && let Some(found) = parent.read(cx).find_tracked_local_buffer(path, cx)
+        {
+            return Some(found);
+        }
+        self.tracked_buffers.iter().find_map(|(buffer, tracked)| {
+            let file = buffer.read(cx).file()?.as_local()?;
+            (file.abs_path(cx) == path).then(|| (tracked.project.clone(), buffer.clone()))
+        })
+    }
+
     pub fn file_read_time(&self, path: &Path) -> Option<MTime> {
         self.file_read_times.get(path).copied()
     }
@@ -112,6 +136,7 @@ impl ActionLog {
 
     fn track_buffer_internal(
         &mut self,
+        project: Entity<Project>,
         buffer: Entity<Buffer>,
         is_created: bool,
         cx: &mut Context<Self>,
@@ -151,7 +176,7 @@ impl ActionLog {
             .tracked_buffers
             .entry(buffer.clone())
             .or_insert_with(|| {
-                let open_lsp_handle = self.project.update(cx, |project, cx| {
+                let open_lsp_handle = project.update(cx, |project, cx| {
                     project.register_buffer_with_language_servers(&buffer, cx)
                 });
 
@@ -188,6 +213,7 @@ impl ActionLog {
                     unreviewed_edits = Patch::default();
                 }
                 TrackedBuffer {
+                    project: project.clone(),
                     buffer: buffer.clone(),
                     diff_base,
                     external_diff_base: None,
@@ -201,7 +227,7 @@ impl ActionLog {
                     _maintain_diff: cx.spawn({
                         let buffer = buffer.clone();
                         async move |this, cx| {
-                            Self::maintain_diff(this, buffer, diff_update_rx, cx)
+                            Self::maintain_diff(this, project, buffer, diff_update_rx, cx)
                                 .await
                                 .ok();
                         }
@@ -271,8 +297,9 @@ impl ActionLog {
                     // If the buffer had been deleted by a tool, but it got
                     // resurrected externally, we want to clear the edits we
                     // were tracking and reset the buffer's state.
+                    let project = tracked_buffer.project.clone();
                     self.tracked_buffers.remove(&buffer);
-                    self.track_buffer_internal(buffer, false, cx);
+                    self.track_buffer_internal(project, buffer, false, cx);
                 }
                 cx.notify();
             }
@@ -281,16 +308,15 @@ impl ActionLog {
 
     async fn maintain_diff(
         this: WeakEntity<Self>,
+        project: Entity<Project>,
         buffer: Entity<Buffer>,
         mut buffer_updates: mpsc::UnboundedReceiver<(ChangeAuthor, text::BufferSnapshot)>,
         cx: &mut AsyncApp,
     ) -> Result<()> {
-        let git_diff = this
-            .update(cx, |this, cx| {
-                this.project.update(cx, |project, cx| {
-                    project.open_uncommitted_diff(buffer.clone(), cx)
-                })
-            })?
+        let git_diff = project
+            .update(cx, |project, cx| {
+                project.open_uncommitted_diff(buffer.clone(), cx)
+            })
             .await
             .ok();
         let (mut git_diff_updates_tx, mut git_diff_updates_rx) = watch::channel(());
@@ -539,11 +565,12 @@ impl ActionLog {
 
     /// Track a buffer as read by agent, so we can notify the model about user edits.
     pub fn buffer_read(&mut self, buffer: Entity<Buffer>, cx: &mut Context<Self>) {
-        self.buffer_read_impl(buffer, true, cx);
+        self.buffer_read_impl(self.project.clone(), buffer, true, cx);
     }
 
     fn buffer_read_impl(
         &mut self,
+        project: Entity<Project>,
         buffer: Entity<Buffer>,
         record_file_read_time: bool,
         cx: &mut Context<Self>,
@@ -551,13 +578,13 @@ impl ActionLog {
         if let Some(linked_action_log) = &self.linked_action_log {
             // We don't want to share read times since the other agent hasn't read it necessarily
             linked_action_log.update(cx, |log, cx| {
-                log.buffer_read_impl(buffer.clone(), false, cx);
+                log.buffer_read_impl(project.clone(), buffer.clone(), false, cx);
             });
         }
         if record_file_read_time {
             self.update_file_read_time(&buffer, cx);
         }
-        self.track_buffer_internal(buffer, false, cx);
+        self.track_buffer_internal(project, buffer, false, cx);
     }
 
     /// Mark a buffer as created by agent, so we can refresh it in the context
@@ -580,16 +607,17 @@ impl ActionLog {
         if record_file_read_time {
             self.update_file_read_time(&buffer, cx);
         }
-        self.track_buffer_internal(buffer, true, cx);
+        self.track_buffer_internal(self.project.clone(), buffer, true, cx);
     }
 
     /// Mark a buffer as edited by agent, so we can refresh it in the context
     pub fn buffer_edited(&mut self, buffer: Entity<Buffer>, cx: &mut Context<Self>) {
-        self.buffer_edited_impl(buffer, true, cx);
+        self.buffer_edited_impl(self.project.clone(), buffer, true, cx);
     }
 
     fn buffer_edited_impl(
         &mut self,
+        project: Entity<Project>,
         buffer: Entity<Buffer>,
         record_file_read_time: bool,
         cx: &mut Context<Self>,
@@ -597,14 +625,14 @@ impl ActionLog {
         if let Some(linked_action_log) = &self.linked_action_log {
             // We don't want to share read times since the other agent hasn't read it necessarily
             linked_action_log.update(cx, |log, cx| {
-                log.buffer_edited_impl(buffer.clone(), false, cx);
+                log.buffer_edited_impl(project.clone(), buffer.clone(), false, cx);
             });
         }
         if record_file_read_time {
             self.update_file_read_time(&buffer, cx);
         }
         let new_version = buffer.read(cx).version();
-        let tracked_buffer = self.track_buffer_internal(buffer, false, cx);
+        let tracked_buffer = self.track_buffer_internal(project, buffer, false, cx);
         if let TrackedBufferStatus::Deleted = tracked_buffer.status {
             tracked_buffer.status = TrackedBufferStatus::Modified;
         }
@@ -618,6 +646,7 @@ impl ActionLog {
     /// text, or returns `None` if the edit doesn't apply to it.
     pub fn buffer_edited_externally(
         &mut self,
+        project: &Entity<Project>,
         buffer: Entity<Buffer>,
         kind: ExternalEditKind,
         revert: &dyn Fn(&str) -> Option<String>,
@@ -625,7 +654,7 @@ impl ActionLog {
     ) {
         if let Some(linked_action_log) = &self.linked_action_log {
             linked_action_log.update(cx, |log, cx| {
-                log.buffer_edited_externally(buffer.clone(), kind, revert, cx);
+                log.buffer_edited_externally(project, buffer.clone(), kind, revert, cx);
             });
         }
         if kind == ExternalEditKind::Deleted {
@@ -660,7 +689,7 @@ impl ActionLog {
         };
         let was_tracked = self.tracked_buffers.contains_key(&buffer);
         let version = buffer.read(cx).version();
-        let tracked_buffer = self.track_buffer_internal(buffer, false, cx);
+        let tracked_buffer = self.track_buffer_internal(project.clone(), buffer, false, cx);
         match kind {
             ExternalEditKind::Created if !was_tracked => {
                 tracked_buffer.status = TrackedBufferStatus::Created {
@@ -684,7 +713,8 @@ impl ActionLog {
         // Ok to propagate file read time removal to linked action log
         self.remove_file_read_time(&buffer, cx);
         let has_linked_action_log = self.linked_action_log.is_some();
-        let tracked_buffer = self.track_buffer_internal(buffer.clone(), false, cx);
+        let tracked_buffer =
+            self.track_buffer_internal(self.project.clone(), buffer.clone(), false, cx);
         match tracked_buffer.status {
             TrackedBufferStatus::Created { .. } => {
                 self.tracked_buffers.remove(&buffer);
@@ -796,6 +826,7 @@ impl ActionLog {
 
         let mut metrics = ActionLogMetrics::for_buffer(buffer.read(cx));
         let mut undo_info: Option<PerBufferUndo> = None;
+        let project = tracked_buffer.project.clone();
         let task = match &tracked_buffer.status {
             TrackedBufferStatus::Created {
                 existing_file_content,
@@ -815,6 +846,7 @@ impl ActionLog {
                     });
 
                     undo_info = Some(PerBufferUndo {
+                        project: project.clone(),
                         buffer: buffer.downgrade(),
                         edits_to_restore: vec![(
                             Anchor::min_for_buffer(buffer_id)..Anchor::max_for_buffer(buffer_id),
@@ -825,8 +857,7 @@ impl ActionLog {
                         },
                     });
 
-                    self.project
-                        .update(cx, |project, cx| project.save_buffer(buffer.clone(), cx))
+                    project.update(cx, |project, cx| project.save_buffer(buffer.clone(), cx))
                 } else {
                     // For a file created by AI with no pre-existing content,
                     // only delete the file if we're certain it contains only AI content
@@ -846,8 +877,7 @@ impl ActionLog {
                             .read(cx)
                             .entry_id(cx)
                             .and_then(|entry_id| {
-                                self.project
-                                    .update(cx, |project, cx| project.delete_entry(entry_id, cx))
+                                project.update(cx, |project, cx| project.delete_entry(entry_id, cx))
                             })
                             .unwrap_or_else(|| Task::ready(Ok(())));
 
@@ -875,14 +905,13 @@ impl ActionLog {
                 buffer.update(cx, |buffer, cx| {
                     buffer.set_text(tracked_buffer.diff_base.to_string(), cx)
                 });
-                let save = self
-                    .project
-                    .update(cx, |project, cx| project.save_buffer(buffer.clone(), cx));
+                let save =
+                    project.update(cx, |project, cx| project.save_buffer(buffer.clone(), cx));
 
                 // Clear all tracked edits for this buffer and start over as if we just read it.
                 metrics.add_edits(tracked_buffer.unreviewed_edits.edits());
                 self.tracked_buffers.remove(&buffer);
-                self.buffer_read(buffer.clone(), cx);
+                self.buffer_read_impl(project, buffer.clone(), true, cx);
                 cx.notify();
                 save
             }
@@ -951,14 +980,14 @@ impl ActionLog {
 
                 if !edits_to_restore.is_empty() {
                     undo_info = Some(PerBufferUndo {
+                        project: project.clone(),
                         buffer: buffer.downgrade(),
                         edits_to_restore,
                         status: UndoBufferStatus::Modified,
                     });
                 }
 
-                self.project
-                    .update(cx, |project, cx| project.save_buffer(buffer, cx))
+                project.update(cx, |project, cx| project.save_buffer(buffer, cx))
             }
         };
         if let Some(telemetry) = telemetry {
@@ -1078,10 +1107,10 @@ impl ActionLog {
             });
 
             if !self.tracked_buffers.contains_key(&buffer) {
-                self.buffer_edited(buffer.clone(), cx);
+                self.buffer_edited_impl(per_buffer_undo.project.clone(), buffer.clone(), true, cx);
             }
 
-            let save = self
+            let save = per_buffer_undo
                 .project
                 .update(cx, |project, cx| project.save_buffer(buffer, cx));
             save_tasks.push(save);
@@ -1339,6 +1368,7 @@ enum TrackedBufferStatus {
 }
 
 pub struct TrackedBuffer {
+    project: Entity<Project>,
     buffer: Entity<Buffer>,
     diff_base: Rope,
     /// Replaces `diff_base` at the next agent update, for edits made outside Zed.
@@ -1434,6 +1464,7 @@ mod tests {
         // The file already holds the edit, which the agent made on its own.
         action_log.update(cx, |log, cx| {
             log.buffer_edited_externally(
+                &project,
                 buffer.clone(),
                 ExternalEditKind::Modified,
                 &|text| Some(text.replace("TWO", "two")),
@@ -1457,7 +1488,13 @@ mod tests {
         // base, so its revert doesn't apply.
         buffer.update(cx, |buffer, cx| buffer.set_text("one\nTWO\nTHREE\n", cx));
         action_log.update(cx, |log, cx| {
-            log.buffer_edited_externally(buffer.clone(), ExternalEditKind::Modified, &|_| None, cx);
+            log.buffer_edited_externally(
+                &project,
+                buffer.clone(),
+                ExternalEditKind::Modified,
+                &|_| None,
+                cx,
+            );
         });
         cx.run_until_parked();
         let hunks = unreviewed_hunks(&action_log, cx);

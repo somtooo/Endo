@@ -908,6 +908,30 @@ impl ConversationView {
         })
     }
 
+    pub fn take_moved_queues(&self, window: &mut Window, cx: &mut App) {
+        if let Some(connected) = self.as_connected() {
+            for view in connected.threads.values() {
+                view.update(cx, |view, cx| view.take_moved_queue(window, cx));
+            }
+        }
+    }
+
+    pub(crate) fn activate_cached_session(
+        &self,
+        thread: &Entity<AcpThread>,
+        cx: &mut Context<Self>,
+    ) {
+        let root = thread.read(cx);
+        if root.project() != &self.project
+            && let Some(folders) = find_agent_ui_hooks(&root.connection().agent_id(), cx)
+                .and_then(|hooks| hooks.session_folders(root.connection(), root.session_id(), cx))
+        {
+            thread.update(cx, |thread, cx| {
+                thread.activate_in_project(self.project.clone(), &folders, cx)
+            });
+        }
+    }
+
     pub(crate) fn root_thread(&self, cx: &App) -> Option<Entity<AcpThread>> {
         self.root_thread_view()
             .map(|view| view.read(cx).thread.clone())
@@ -1861,7 +1885,7 @@ impl ConversationView {
             });
 
         let weak = cx.weak_entity();
-        cx.new(|cx| {
+        let view = cx.new(|cx| {
             ThreadView::new(
                 self.thread_id,
                 thread,
@@ -1888,7 +1912,9 @@ impl ConversationView {
                 window,
                 cx,
             )
-        })
+        });
+        view.update(cx, |view, cx| view.register_session_view(window, cx));
+        view
     }
 
     fn handle_auth_required(
@@ -5782,6 +5808,82 @@ pub(crate) mod tests {
         cx.run_until_parked();
         assert_eq!(cx.delivered_system_notifications().len(), 1);
         assert_eq!(cx.delivered_system_notifications()[0].body, completion);
+    }
+
+    #[gpui::test]
+    async fn moved_follow_ups_wait_in_the_destination(cx: &mut TestAppContext) {
+        init_test(cx);
+        struct Movable;
+        impl crate::agent_ui_hooks::AgentUiHooks for Movable {
+            fn supports_session_moves(&self) -> bool {
+                true
+            }
+        }
+        let connection = StubAgentConnection::new();
+        cx.update(|cx| {
+            crate::agent_ui_hooks::register_agent_ui_hooks(
+                connection.agent_id(),
+                Rc::new(Movable),
+                cx,
+            );
+        });
+        let (source, source_cx) =
+            setup_conversation_view(StubAgentServer::new(connection), cx).await;
+        let original = active_thread(&source, source_cx);
+        let thread = original.update_in(source_cx, |view, window, cx| {
+            for text in ["first", "second"] {
+                view.add_to_queue(vec![text.into()], vec![], window, cx);
+            }
+            assert!(!view.message_queue.is_paused());
+            view.thread.clone()
+        });
+        let (destination, cx) =
+            setup_conversation_view(StubAgentServer::new(StubAgentConnection::new()), cx).await;
+        let target = destination.update_in(cx, |view, window, cx| {
+            let conversation = cx.new(|cx| {
+                let mut conversation = Conversation::default();
+                conversation.register_thread(thread.clone(), cx);
+                conversation
+            });
+            view.new_thread_view(thread.clone(), conversation, false, None, window, cx)
+        });
+        // A second editor opened from a mention still owns its queue.
+        target.update_in(cx, |view, window, cx| {
+            view.add_to_queue(vec!["local".into()], vec![], window, cx);
+        });
+        original.update_in(cx, |view, window, cx| {
+            view.take_moved_queue(window, cx);
+            assert_eq!(view.message_queue.len(), 2);
+        });
+        target.update_in(cx, |view, window, cx| {
+            assert_eq!(view.message_queue.len(), 1);
+            assert!(!view.message_queue.is_paused());
+            let project = view.project.upgrade().expect("destination project");
+            let folders = project.read(cx).default_path_list(cx);
+            thread.update(cx, |thread, cx| {
+                thread.activate_in_project(project, &folders, cx)
+            });
+            view.take_moved_queue(window, cx);
+        });
+        original.read_with(cx, |view, _| assert!(!view.has_queued_messages()));
+        target.update_in(cx, |view, window, cx| {
+            view.take_moved_queue(window, cx);
+            assert!(view.message_queue.is_paused());
+            assert!(!view.send_queued_message_after_generation_stopped(false, window, cx));
+            let messages = view
+                .message_queue
+                .iter()
+                .map(|entry| entry.content.clone())
+                .collect::<Vec<_>>();
+            assert_eq!(
+                messages,
+                vec![
+                    vec![acp_v2::ContentBlock::from("local")],
+                    vec![acp_v2::ContentBlock::from("first")],
+                    vec!["second".into()]
+                ]
+            );
+        });
     }
 
     #[gpui::test]

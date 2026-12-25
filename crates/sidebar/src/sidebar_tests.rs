@@ -5847,6 +5847,86 @@ async fn test_closing_active_agent_panel_terminal_activates_neighbor(cx: &mut Te
 }
 
 #[gpui::test]
+async fn test_running_thread_moves_between_projects(cx: &mut TestAppContext) {
+    let project = init_test_project_with_agent_panel("/parent", cx).await;
+    let fs = project.read_with(cx, |project, _| project.fs().clone());
+    let destination = project::Project::test(fs, [Path::new("/parent/src")], cx).await;
+    let (multi_workspace, cx) =
+        cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+    let (sidebar, panel) = setup_sidebar_with_agent_panel(&multi_workspace, cx);
+    let connection = StubAgentConnection::new();
+    open_thread_with_connection(&panel, connection.clone(), cx);
+    send_message(&panel, cx);
+    let session = active_session_id(&panel, cx);
+    let running = |cx: &mut VisualTestContext| {
+        cx.run_until_parked();
+        sidebar.read_with(cx, |sidebar, _| {
+            sidebar
+                .contents
+                .entries
+                .iter()
+                .filter_map(|entry| match entry {
+                    ListEntry::ProjectHeader {
+                        label,
+                        has_running_threads: true,
+                        ..
+                    } => Some(label.to_string()),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        })
+    };
+    assert_eq!(running(cx), ["parent"], "initial project activity");
+    save_test_thread_metadata(&session, &destination, cx).await;
+    assert!(running(cx).is_empty(), "old project still spinning");
+    let child = multi_workspace.update_in(cx, |mw, window, cx| {
+        mw.test_add_workspace(destination, window, cx)
+    });
+    assert_eq!(running(cx), ["src"], "destination activity");
+    cx.read(|cx| {
+        let mw = multi_workspace.read(cx);
+        let parent = mw
+            .workspaces()
+            .find(|workspace| *workspace != &child)
+            .expect("parent");
+        let info = all_thread_infos_for_workspace(parent, cx)
+            .next()
+            .expect("source");
+        let store = ThreadMetadataStore::global(cx);
+        let row = store.read(cx).entry(info.thread_id).expect("moved row");
+        let destination = find_workspace_for_thread(mw, row, cx);
+        for retained in [false, true] {
+            let mut source = info.clone();
+            source.is_background = retained;
+            let mut target = info.clone();
+            target.is_background = !retained;
+            let views = [(parent, &source), (&child, &target)];
+            for order in [views, [views[1], views[0]]] {
+                let (selected, _) = order
+                    .into_iter()
+                    .max_by_key(|(workspace, info)| {
+                        info.priority_for_row(row, workspace, destination.as_ref())
+                    })
+                    .expect("active view");
+                assert_eq!(selected, &child);
+            }
+        }
+    });
+    sidebar.update(cx, |sidebar, cx| {
+        for group in multi_workspace.read(cx).project_groups(cx) {
+            sidebar.set_group_expanded(&group.key, false, cx);
+        }
+        sidebar.update_entries(cx);
+    });
+    assert_eq!(running(cx), ["src"], "collapsed activity");
+    open_thread_with_connection(&panel, connection, cx);
+    send_message(&panel, cx);
+    let mut projects = running(cx);
+    projects.sort();
+    assert_eq!(projects, ["parent", "src"], "independent activity");
+}
+
+#[gpui::test]
 async fn test_parallel_threads_shown_with_live_status(cx: &mut TestAppContext) {
     let project = init_test_project_with_agent_panel("/my-project", cx).await;
     let (multi_workspace, cx) =
@@ -9481,7 +9561,27 @@ async fn test_absorbed_worktree_completion_triggers_notification(cx: &mut TestAp
         vec!["v [project]", "  Hello {wt-feature-a} * (running)",]
     );
 
+    let key = multi_workspace.read_with(cx, |mw, cx| {
+        mw.project_groups(cx).into_iter().next().expect("group").key
+    });
+    sidebar.update(cx, |sidebar, cx| {
+        sidebar.set_group_expanded(&key, false, cx);
+        sidebar.update_entries(cx);
+    });
+    cx.run_until_parked();
     connection.end_turn(session_id, acp_v1::StopReason::EndTurn);
+    cx.run_until_parked();
+    sidebar.update(cx, |sidebar, cx| {
+        assert!(sidebar.contents.entries.iter().any(|entry| matches!(
+            entry,
+            ListEntry::ProjectHeader {
+                has_notifications: true,
+                ..
+            }
+        )));
+        sidebar.set_group_expanded(&key, true, cx);
+        sidebar.update_entries(cx);
+    });
     cx.run_until_parked();
 
     assert_eq!(
