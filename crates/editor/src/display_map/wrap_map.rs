@@ -1,5 +1,5 @@
 use super::{
-    Highlights,
+    Highlights, LineStyles,
     dimensions::RowDelta,
     fold_map::{Chunk, FoldRows},
     invisibles::{is_invisible, is_standalone_grapheme, replacement},
@@ -13,7 +13,7 @@ use gpui::{
     Task, TextSystem,
 };
 use language::{LanguageAwareStyling, Point, language_settings::SoftWrapIndent};
-use multi_buffer::RowInfo;
+use multi_buffer::{Anchor, RowInfo, ToPoint as _};
 use std::{
     cmp,
     collections::VecDeque,
@@ -44,7 +44,7 @@ impl_for_row_types! {
 /// See the [`display_map` module documentation](crate::display_map) for more information.
 pub struct WrapMap {
     snapshot: WrapSnapshot,
-    pending_edits: VecDeque<(TabSnapshot, Vec<TabEdit>)>,
+    pending_edits: VecDeque<PendingEdit>,
     interpolated_edits: WrapPatch,
     edits_since_sync: WrapPatch,
     wrap_width: Option<Pixels>,
@@ -52,14 +52,60 @@ pub struct WrapMap {
     background_task: Option<Task<()>>,
     font_with_size: (Font, Pixels),
     // SUZURI: Native line typography must keep wrapping aligned with scaled text.
-    line_font_scales: Arc<HashMap<u32, f32>>,
+    line_styles: LineStyles,
+    /// `line_styles` as rows of the latest tab snapshot.
+    line_font_scales: LineFontScales,
 }
+
+// SUZURI: begin
+/// Rows to wrap again, because their text or their font scale changed.
+#[derive(Clone)]
+struct PendingEdit {
+    /// Orders edits. A change of font scale has no tab snapshot version of its
+    /// own to tell it apart from what is already wrapped.
+    sequence: usize,
+    tab_snapshot: TabSnapshot,
+    line_font_scales: LineFontScales,
+    tab_edits: Vec<TabEdit>,
+}
+
+/// Font scales by tab row. Rows at the normal size are left out.
+type LineFontScales = Arc<HashMap<u32, f32>>;
+
+fn line_font_scales(styles: &LineStyles, tab_snapshot: &TabSnapshot) -> LineFontScales {
+    if styles.is_empty() {
+        return Arc::default();
+    }
+    let fold_snapshot = &tab_snapshot.fold_snapshot;
+    let inlay_snapshot = &fold_snapshot.inlay_snapshot;
+    let to_tab_row = |anchor: Anchor, bias| {
+        let point = anchor.to_point(&inlay_snapshot.buffer);
+        let fold_point = fold_snapshot.to_fold_point(inlay_snapshot.to_inlay_point(point), bias);
+        tab_snapshot.fold_point_to_tab_point(fold_point).row()
+    };
+    let mut entries = styles.iter().collect::<Vec<_>>();
+    entries.sort_by_key(|(key, _)| **key);
+    let mut scales = HashMap::default();
+    for (_, entry) in entries {
+        let (style, ranges) = entry.as_ref();
+        for range in ranges {
+            for row in to_tab_row(range.start, Bias::Left)..=to_tab_row(range.end, Bias::Right) {
+                scales.entry(row).or_insert(style.font_scale);
+            }
+        }
+    }
+    scales.retain(|_, scale| *scale != 1.0);
+    Arc::new(scales)
+}
+// SUZURI: end
 
 #[derive(Clone)]
 pub struct WrapSnapshot {
     pub(super) tab_snapshot: TabSnapshot,
     transforms: SumTree<Transform>,
     interpolated: bool,
+    // SUZURI: The last `PendingEdit` this includes.
+    sequence: usize,
 }
 
 impl std::ops::Deref for WrapSnapshot {
@@ -204,6 +250,7 @@ impl WrapMap {
             let mut this = Self {
                 font_with_size: (font, font_size),
                 // SUZURI: Native line typography must keep wrapping aligned with scaled text.
+                line_styles: Arc::default(),
                 line_font_scales: Arc::default(),
                 wrap_width: None,
                 soft_wrap_indent: SoftWrapIndent::default(),
@@ -232,8 +279,12 @@ impl WrapMap {
         edits: Vec<TabEdit>,
         cx: &mut Context<Self>,
     ) -> (WrapSnapshot, WrapPatch) {
+        // SUZURI: Edits and folds move styled lines to other rows.
+        self.line_font_scales = line_font_scales(&self.line_styles, &tab_snapshot);
         if self.wrap_width.is_some() {
-            self.pending_edits.push_back((tab_snapshot, edits));
+            if tab_snapshot.version > self.snapshot.tab_snapshot.version {
+                self.push_pending_edit(tab_snapshot, edits);
+            }
             self.flush_edits(cx);
         } else {
             self.edits_since_sync = self
@@ -250,10 +301,6 @@ impl WrapMap {
              otherwise is_rewrapping never settles and frozen scrollbar ranges leak"
         );
         (self.snapshot.clone(), mem::take(&mut self.edits_since_sync))
-    }
-    // SUZURI: Native line typography must keep wrapping aligned with scaled text.
-    pub fn tab_snapshot(&self) -> &TabSnapshot {
-        &self.snapshot.tab_snapshot
     }
 
     #[ztracing::instrument(skip_all)]
@@ -286,17 +333,49 @@ impl WrapMap {
     }
 
     // SUZURI: Native line typography must keep wrapping aligned with scaled text.
-    pub fn set_line_font_scales(
-        &mut self,
-        scales: HashMap<u32, f32>,
-        cx: &mut Context<Self>,
-    ) -> bool {
-        if self.line_font_scales.as_ref() == &scales {
-            return false;
+    pub(super) fn set_line_styles(&mut self, styles: LineStyles, cx: &mut Context<Self>) {
+        let scales = line_font_scales(&styles, &self.snapshot.tab_snapshot);
+        self.line_styles = styles;
+        let previous = mem::replace(&mut self.line_font_scales, scales);
+        let scales = &self.line_font_scales;
+        let mut rows = previous
+            .keys()
+            .chain(scales.keys())
+            .copied()
+            .filter(|row| previous.get(row) != scales.get(row))
+            .collect::<Vec<_>>();
+        if self.wrap_width.is_none() || rows.is_empty() {
+            return;
         }
-        self.line_font_scales = Arc::new(scales);
-        self.rewrap(cx);
-        true
+        rows.sort_unstable();
+        rows.dedup();
+        let tab_edits = rows
+            .into_iter()
+            .map(|row| {
+                let start = TabPoint::new(row, 0);
+                TabEdit {
+                    old: start..start,
+                    new: start..start,
+                }
+            })
+            .collect::<Vec<_>>();
+        self.push_pending_edit(self.snapshot.tab_snapshot.clone(), tab_edits);
+        self.flush_edits(cx);
+    }
+
+    // SUZURI: See `PendingEdit`.
+    fn push_pending_edit(&mut self, tab_snapshot: TabSnapshot, tab_edits: Vec<TabEdit>) {
+        let sequence = self
+            .pending_edits
+            .back()
+            .map_or(self.snapshot.sequence, |edit| edit.sequence)
+            + 1;
+        self.pending_edits.push_back(PendingEdit {
+            sequence,
+            tab_snapshot,
+            line_font_scales: self.line_font_scales.clone(),
+            tab_edits,
+        });
     }
 
     #[ztracing::instrument(skip_all)]
@@ -417,8 +496,8 @@ impl WrapMap {
     fn flush_edits(&mut self, cx: &mut Context<Self>) {
         if !self.snapshot.interpolated {
             let mut to_remove_len = 0;
-            for (tab_snapshot, _) in &self.pending_edits {
-                if tab_snapshot.version <= self.snapshot.tab_snapshot.version {
+            for edit in &self.pending_edits {
+                if edit.sequence <= self.snapshot.sequence {
                     to_remove_len += 1;
                 } else {
                     break;
@@ -441,18 +520,22 @@ impl WrapMap {
             let mut fragment_builder =
                 LineFragmentBuilder::new(text_system.clone(), &font, font_size);
             let mut line_wrapper = text_system.line_wrapper(font, font_size);
-            // SUZURI: Native line typography must keep wrapping aligned with scaled text.
-            let line_font_scales = self.line_font_scales.clone();
 
             let update_passes = pending_edits.len();
             let total_new_rows = pending_edits
                 .iter()
-                .flat_map(|(_, tab_edits)| tab_edits.iter())
+                .flat_map(|edit| edit.tab_edits.iter())
                 .map(|edit| (edit.new.end.row().saturating_sub(edit.new.start.row()) + 1) as usize)
                 .sum::<usize>();
             if update_passes + total_new_rows < WRAP_YIELD_ROW_INTERVAL {
                 let mut wrap_edits = Patch::default();
-                for (tab_snapshot, tab_edits) in pending_edits {
+                for PendingEdit {
+                    sequence,
+                    tab_snapshot,
+                    line_font_scales,
+                    tab_edits,
+                } in pending_edits
+                {
                     let indent_adjustment = self.indent_adjustment(tab_snapshot.tab_size);
                     let edits = gpui::block_on(snapshot.update(
                         tab_snapshot,
@@ -464,6 +547,7 @@ impl WrapMap {
                         &mut line_wrapper,
                         &mut fragment_builder,
                     ));
+                    snapshot.sequence = sequence;
                     wrap_edits = wrap_edits.compose(&edits);
                 }
                 self.snapshot = snapshot;
@@ -472,7 +556,13 @@ impl WrapMap {
                 let soft_wrap_indent = self.soft_wrap_indent;
                 let update_task = cx.background_spawn(async move {
                     let mut edits = Patch::default();
-                    for (tab_snapshot, tab_edits) in pending_edits {
+                    for PendingEdit {
+                        sequence,
+                        tab_snapshot,
+                        line_font_scales,
+                        tab_edits,
+                    } in pending_edits
+                    {
                         let indent_adjustment =
                             indent_adjustment_for(soft_wrap_indent, tab_snapshot.tab_size);
                         let wrap_edits = snapshot
@@ -487,6 +577,7 @@ impl WrapMap {
                                 &mut fragment_builder,
                             )
                             .await;
+                        snapshot.sequence = sequence;
                         edits = edits.compose(&wrap_edits);
                     }
                     (snapshot, edits)
@@ -522,11 +613,14 @@ impl WrapMap {
 
         let was_interpolated = self.snapshot.interpolated;
         let mut to_remove_len = 0;
-        for (tab_snapshot, edits) in &self.pending_edits {
-            if tab_snapshot.version <= self.snapshot.tab_snapshot.version {
+        for edit in &self.pending_edits {
+            if edit.sequence <= self.snapshot.sequence {
                 to_remove_len += 1;
             } else {
-                let interpolated_edits = self.snapshot.interpolate(tab_snapshot.clone(), edits);
+                let interpolated_edits = self
+                    .snapshot
+                    .interpolate(edit.tab_snapshot.clone(), &edit.tab_edits);
+                self.snapshot.sequence = edit.sequence;
                 self.edits_since_sync = self.edits_since_sync.compose(&interpolated_edits);
                 self.interpolated_edits = self.interpolated_edits.compose(&interpolated_edits);
             }
@@ -550,6 +644,7 @@ impl WrapSnapshot {
             transforms,
             tab_snapshot,
             interpolated: true,
+            sequence: 0,
         }
     }
 
@@ -618,6 +713,7 @@ impl WrapSnapshot {
                 tab_snapshot: new_tab_snapshot,
                 transforms: new_transforms,
                 interpolated: true,
+                sequence: self.sequence,
             },
         );
         self.check_invariants();
@@ -806,6 +902,7 @@ impl WrapSnapshot {
                 tab_snapshot: new_tab_snapshot,
                 transforms: new_transforms,
                 interpolated: false,
+                sequence: self.sequence,
             },
         );
         self.check_invariants();
@@ -1563,6 +1660,7 @@ mod tests {
     use crate::{
         MultiBuffer,
         display_map::{
+            HighlightKey, LineStyle,
             fold_map::{FoldMap, FoldSnapshot},
             inlay_map::InlayMap,
             tab_map::TabMap,
@@ -1648,6 +1746,76 @@ mod tests {
             wrap_snapshot.text(),
             "fn main() {\n    let some_variable = \n            1;\n    let some_variable = \n            2;\n}"
         );
+    }
+
+    #[gpui::test]
+    async fn test_line_styles_change_while_wrapping(cx: &mut gpui::TestAppContext) {
+        init_test(cx);
+        cx.background_executor.set_block_on_ticks(0..=0);
+        let tab_size = 4.try_into().unwrap();
+        let wrap_width = Some(px(14.0) * 15.0);
+        let line = "some words that need wrapping\n";
+        let buffer = cx.update(|cx| MultiBuffer::build_simple(&line.repeat(1_000), cx));
+        let subscription = buffer.update(cx, |buffer, _| buffer.subscribe());
+        let snapshot = buffer.read_with(cx, |buffer, cx| buffer.snapshot(cx));
+        let (mut inlay_map, inlay_snapshot) = InlayMap::new(snapshot.clone());
+        let (mut fold_map, fold_snapshot) = FoldMap::new(inlay_snapshot);
+        let (mut tab_map, _) = TabMap::new(fold_snapshot, tab_size);
+        let tab_snapshot = tab_map.set_max_expansion_column(32);
+        let new_map = |tab_snapshot: TabSnapshot, cx: &mut gpui::TestAppContext| {
+            cx.update(|cx| WrapMap::new(tab_snapshot, test_font(), px(14.0), wrap_width, cx))
+                .0
+        };
+        let styles = |rows: &[u32]| -> LineStyles {
+            let ranges = rows
+                .iter()
+                .map(|row| {
+                    let end = snapshot.line_len(multi_buffer::MultiBufferRow(*row));
+                    snapshot.anchor_before(Point::new(*row, 0))
+                        ..snapshot.anchor_after(Point::new(*row, end))
+                })
+                .collect();
+            let style = LineStyle {
+                font_scale: 2.0,
+                line_height: 1.0,
+            };
+            let key = HighlightKey::MarkdownLivePreview(0);
+            Arc::new(HashMap::from_iter([(key, Arc::new((style, ranges)))]))
+        };
+
+        let wrap_map = new_map(tab_snapshot, cx);
+        wrap_map.update(cx, |map, cx| {
+            assert!(map.background_task.is_some());
+            map.set_line_styles(styles(&[10, 500]), cx);
+            map.set_line_styles(styles(&[500, 900]), cx);
+            assert_eq!(map.pending_edits.len(), 2);
+        });
+        let snapshot = buffer.update(cx, |buffer, cx| {
+            buffer.edit([(Point::new(3, 0)..Point::new(3, 0), line)], None, cx);
+            buffer.snapshot(cx)
+        });
+        let (inlay_snapshot, edits) = inlay_map.sync(snapshot, subscription.consume().into_inner());
+        let (fold_snapshot, edits) = fold_map.read(inlay_snapshot, edits);
+        let (tab_snapshot, edits) = tab_map.sync(fold_snapshot, edits, tab_size);
+        wrap_map.update(cx, |map, cx| {
+            assert!(map.background_task.is_some());
+            map.sync(tab_snapshot.clone(), edits, cx);
+        });
+        cx.run_until_parked();
+
+        let fresh_map = new_map(tab_snapshot, cx);
+        cx.run_until_parked();
+        fresh_map.update(cx, |map, cx| map.set_line_styles(styles(&[500, 900]), cx));
+        cx.run_until_parked();
+        let [actual, expected] = [&wrap_map, &fresh_map].map(|map| {
+            map.read_with(cx, |map, _| {
+                assert!(!map.is_rewrapping());
+                map.snapshot.text()
+            })
+        });
+        assert_eq!(actual, expected);
+        let unstyled_rows = 1_001 * "some words that\nneed wrapping\n".lines().count();
+        assert!(expected.lines().count() > unstyled_rows);
     }
 
     #[gpui::test]
@@ -1898,6 +2066,7 @@ mod tests {
         let expected_text = wrap_text(
             &tabs_snapshot,
             wrap_width,
+            &LineFontScales::default(),
             indent_adjustment,
             &mut line_wrapper,
             &mut fragment_builder,
@@ -1927,8 +2096,39 @@ mod tests {
 
         let mut next_inlay_id = 0;
         let mut edits = Vec::new();
+        let mut line_styles = LineStyles::default();
         for _i in 0..operations {
             log::info!("{} ==============================================", _i);
+
+            if rng.random_bool(0.4) {
+                line_styles = Arc::new(
+                    (0..rng.random_range(0..=2))
+                        .map(|key| {
+                            let ranges = (0..rng.random_range(1..=3))
+                                .map(|_| {
+                                    let row = rng.random_range(0..=buffer_snapshot.max_point().row);
+                                    let start = Point::new(row, 0);
+                                    let end = Point::new(
+                                        row,
+                                        buffer_snapshot.line_len(multi_buffer::MultiBufferRow(row)),
+                                    );
+                                    buffer_snapshot.anchor_before(start)
+                                        ..buffer_snapshot.anchor_after(end)
+                                })
+                                .collect();
+                            let style = LineStyle {
+                                font_scale: *[1.0, 1.5, 2.0].choose(&mut rng).unwrap(),
+                                line_height: 1.0,
+                            };
+                            (
+                                HighlightKey::MarkdownLivePreview(key),
+                                Arc::new((style, ranges)),
+                            )
+                        })
+                        .collect(),
+                );
+                wrap_map.update(cx, |map, cx| map.set_line_styles(line_styles.clone(), cx));
+            }
 
             let mut buffer_edits = Vec::new();
             match rng.random_range(0..=100) {
@@ -2001,6 +2201,7 @@ mod tests {
             let expected_text = wrap_text(
                 &tabs_snapshot,
                 wrap_width,
+                &line_font_scales(&line_styles, &tabs_snapshot),
                 indent_adjustment,
                 &mut line_wrapper,
                 &mut fragment_builder,
@@ -2121,6 +2322,7 @@ mod tests {
     fn wrap_text(
         tab_snapshot: &TabSnapshot,
         wrap_width: Option<Pixels>,
+        line_font_scales: &HashMap<u32, f32>,
         indent_adjustment: IndentAdjustment,
         line_wrapper: &mut LineWrapper,
         fragment_builder: &mut LineFragmentBuilder,
@@ -2166,7 +2368,10 @@ mod tests {
                 }
 
                 let mut prev_ix = 0;
-                for boundary in line_wrapper.wrap_line(fragments, wrap_width, indent_adjustment) {
+                let scale = line_font_scales.get(&(row as u32)).copied().unwrap_or(1.0);
+                for boundary in
+                    line_wrapper.wrap_line(fragments, wrap_width / scale, indent_adjustment)
+                {
                     wrapped_text.push_str(&line[prev_ix..boundary.ix]);
                     wrapped_text.push('\n');
                     wrapped_text.push_str(&" ".repeat(boundary.next_indent as usize));

@@ -20,7 +20,9 @@ Everything is cached in `~/.cache/zed-cua-test/v1` (override with
   compiler changes. It is loaded only into the private Hyprland, never into
   the user's desktop.
 - **Virtual devices:** `virtual-devices.c` creates a virtual pointer and
-  keyboard on the private Hyprland.
+  keyboard on the private Hyprland. Without arguments it keeps them until the
+  display closes. With arguments it sends evenly paced scrolling or keys and
+  exits, which `script/live-preview-perf-compare` uses.
 - **Zed:** `cargo build --locked -p zed --bin zed --features wayland-first-seat`
   in the worktree. Debug builds read assets from their checkout, so the
   binary runs in place; a later rebuild doesn't affect a running Zed.

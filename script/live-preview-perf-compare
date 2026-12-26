@@ -1,0 +1,745 @@
+#!/usr/bin/env python3
+"""Compare the Markdown live preview's speed and memory use between two commits.
+
+Usage: script/live-preview-perf-compare BASE CANDIDATE
+       script/live-preview-perf-compare BASE CANDIDATE --quick
+       script/live-preview-perf-compare BASE CANDIDATE --doc ~/exported-thread.md
+
+Builds both commits with the release-fast profile, then runs the same session on
+each in the private display of the zed-cua-test skill: open a file, sit idle,
+scroll, jump, move the cursor and type. REPORT.md says whether the candidate meets the
+goals below and how it compares with the base. The exit status is 1 if it
+doesn't.
+
+Sessions: a large generated document with the live preview on, the same document
+with it off, and a small document with it on. The last two are controls: the
+candidate may exceed the base by up to 10% or a fixed tolerance for each
+measurement, whichever is larger.
+
+Each Zed gets at most --memory-limit, because a broken revision can otherwise
+take the whole machine down. Hitting the limit, or never settling, is a result
+and not an error. Sources, builds, samples and screenshots stay in
+target/live-preview-perf. Don't run other heavy work at the same time.
+
+Linux only. Needs Corgi, systemd and what the zed-cua-test skill needs.
+"""
+
+import argparse
+from dataclasses import dataclass, field
+import fcntl
+import hashlib
+import importlib.machinery
+import importlib.util
+import json
+import os
+from pathlib import Path
+import random
+import re
+import shutil
+import statistics
+import subprocess
+import sys
+import threading
+import time
+import tomllib
+
+ROOT = Path(__file__).resolve().parent.parent
+HARNESS = ROOT / ".agents/skills/zed-cua-test/scripts/zedtest"
+SAMPLER = Path("crates/zed/src/perf_samples.rs")
+BUILD_LIMITS = ["-p", "CPUQuota=800%", "-p", "MemoryHigh=12G", "-p", "MemoryMax=14G",
+                "-p", "MemorySwapMax=4G", "-p", "CPUWeight=20", "-p", "IOWeight=20"]
+LARGE_LINES = 200_000
+SMALL_LINES = 200
+TICKS_PER_SECOND = os.sysconf("SC_CLK_TCK")
+
+# (metric, limit, description). Checked on large documents with the live preview on.
+# A frame waits up to 16.7 ms for the 60 Hz display, so times from input to
+# display are compared with the live preview off. Typing and the cursor also have
+# an absolute limit, because both can be slow.
+GOALS = [
+    ("open_extra_ms", 100, "Text is laid out, compared with the live preview off (ms)"),
+    ("settle_extra_ms", 1000, "Finished opening, compared with the live preview off (ms)"),
+    ("idle_growth_mb_per_minute", 1, "Memory growth while idle (MB per minute)"),
+    ("scroll_growth_mb", 200, "Memory kept after scrolling (MB)"),
+    ("peak_extra_mb", 300, "Peak memory, compared with the live preview off (MB)"),
+    ("scroll_frame_shortfall_percent", 5, "Scrolling: fewer frames responding to movements than movements (%)"),
+    ("scroll_p95_extra_ms", 4, "Scrolling: 95th percentile response, compared with the live preview off (ms)"),
+    ("scroll_over_33ms_percent", 1, "Scrolling: responses over 33 ms (%)"),
+    ("scroll_max_ms", 100, "Scrolling: longest response (ms)"),
+    ("scroll_delay_max_ms", 50, "Scrolling: longest time the main thread was held up (ms)"),
+    ("jump_max_ms", 100, "Jumping: longest frame (ms)"),
+    ("type_frame_shortfall_percent", 10, "Typing: fewer frames responding to keys than keys (%)"),
+    ("type_p95_ms", 50, "Typing: 95th percentile response (ms)"),
+    ("type_delay_max_ms", 100, "Typing: longest time the main thread was held up (ms)"),
+    ("type_p95_extra_ms", 4, "Typing: 95th percentile, compared with the live preview off (ms)"),
+    ("cursor_p95_ms", 50, "Moving the cursor: 95th percentile response (ms)"),
+    ("cursor_p95_extra_ms", 4, "Moving the cursor: 95th percentile, compared with the live preview off (ms)"),
+    ("idle_cpu_extra_percent", 1, "Main thread while idle, compared with the live preview off (% CPU)"),
+]
+# Shown without a goal: (metric, description).
+DETAILS = [
+    ("open_ms", "Text is laid out after starting Zed (ms)"),
+    ("first_block_sample_ms", "First sample with a rendered block after starting Zed (ms, sampled every 250)"),
+    ("settled_mb", "Memory while idle (MB)"),
+    ("peak_mb", "Peak memory (MB)"),
+    ("scroll_p95_ms", "Scrolling: 95th percentile response (ms)"),
+    ("scroll_draw_p95_ms", "Scrolling: 95th percentile time drawing a frame (ms)"),
+    ("type_p99_ms", "Typing: 99th percentile response (ms)"),
+]
+# (metric, difference that always passes). Checked on the controls.
+CONTROL_TOLERANCES = [("open_ms", 50), ("settled_mb", 20), ("peak_mb", 30), ("scroll_p95_ms", 1),
+            ("scroll_max_ms", 10), ("type_p95_ms", 1), ("cursor_p95_ms", 1),
+            ("scroll_frame_shortfall_percent", 5), ("type_frame_shortfall_percent", 5),
+            ("scroll_delay_max_ms", 25), ("type_delay_max_ms", 25)]
+CONTROL_TOLERANCE = 0.10
+KEYS = 200
+KEY_INTERVAL_MS = 40
+SCROLL_INTERVAL_MS = 16
+# Pixels per movement (Zed triples them) and number of movements.
+LARGE_SCROLLS = [(40, 300), (-40, 150), (6, 300)]
+SMALL_SCROLLS = [(6, 100), (-6, 100)] * 3
+KEY_CODES = {" ": 57, "a": 30, "e": 18, "f": 33, "g": 34, "h": 35, "i": 23, "l": 38, "n": 49, "p": 25, "t": 20, "y": 21}
+DOWN_KEY_CODE = 108
+EMBEDDED_FILES = {
+    "agent": ["src/templates/**"],
+    "assets": ["../../assets/**"],
+    "grammars": ["src/**"],
+    "settings": ["../../assets/**"],
+}
+
+
+def generate_document(lines, seed=7):
+    """Markdown shaped like an exported agent thread. The same every time."""
+    rng = random.Random(seed)
+    words = ("the preview renders each block around the screen while the editor keeps its own "
+             "snapshot of the buffer and a background task gathers what the whole file needs").split()
+
+    def prose(count):
+        text = [rng.choice(words) for _ in range(count)]
+        for index in range(3, count - 1, 9):
+            style = rng.choice(["**{}**", "*{}*", "`{}`", "[{}](https://example.com/a)", "~~{}~~", "[{}][ref]"])
+            text[index] = style.format(text[index])
+        return " ".join(text).capitalize() + "."
+
+    def output():
+        body = [f"{rng.randrange(1, 900):>5}: {' ' * rng.randrange(0, 12)}{' '.join(rng.choices(words, k=rng.randrange(2, 14)))}"
+                for _ in range(rng.randrange(4, 70))]
+        return [f"**Tool Call: rg -n {rng.choice(words)} crates**", "Status: Completed", "", "```", *body, "```", ""]
+
+    def table():
+        rows = [f"| {rng.choice(words)} | `{rng.choice(words)}` | {rng.randrange(1000)} |" for _ in range(rng.randrange(2, 8))]
+        return ["| Name | Value | Count |", "| --- | --- | ---: |", *rows, ""]
+
+    document = ["# Exported thread", "", "[ref]: https://example.com/reference", ""]
+    while len(document) < lines:
+        document += ["## User", "", prose(rng.randrange(10, 60)), "", "## Assistant", ""]
+        for _ in range(rng.randrange(1, 9)):
+            document += rng.choices(
+                [output, table,
+                 lambda: [prose(rng.randrange(20, 90)), ""],
+                 lambda: [f"- {prose(8)}" for _ in range(rng.randrange(2, 7))] + [""],
+                 lambda: [f"> {prose(14)}", f"> {prose(10)}", ""],
+                 lambda: ["```rust", "fn main() {", '    println!("hello");', "}", "```", ""],
+                 lambda: [f"### {prose(4)}", ""]],
+                weights=[10, 1, 5, 2, 1, 1, 1])[0]()
+    return "\n".join(document) + "\n"
+
+
+def prose_line(document, start):
+    """The first line from `start` on that is a paragraph, counted from 1."""
+    # `splitlines` also splits at characters that don't end a line in Zed.
+    lines = document.read_text().split("\n")
+    fence = None
+    for number in range(2, len(lines)):
+        previous, line, following = lines[number - 2:number + 1]
+        marker = re.match(r" {0,3}(`{3,}|~{3,})(.*)", line)
+        if fence:
+            # Only a bare fence at least as long as the opening one closes it.
+            if marker and marker[1].startswith(fence) and not marker[2].strip():
+                fence = None
+        elif marker:
+            fence = marker[1]
+        elif number >= start and not previous and not following and line[:1].isalpha():
+            return number
+    return start
+
+
+def run(command, log, cwd=None, timeout=None):
+    with log.open("w") as output:
+        result = subprocess.run(command, cwd=cwd, stdout=output, stderr=subprocess.STDOUT,
+                                stdin=subprocess.DEVNULL, timeout=timeout)
+    if result.returncode:
+        raise RuntimeError(f"{' '.join(map(str, command[:4]))}... exited with {result.returncode}; see {log}")
+
+
+def git(*arguments):
+    return subprocess.check_output(["git", "-C", str(ROOT), *arguments], text=True).strip()
+
+
+def add_sampler(source):
+    """Give both revisions this checkout's sampler, so they're measured the same way."""
+    shutil.copyfile(ROOT / SAMPLER, source / SAMPLER)
+    main = source / "crates/zed/src/main.rs"
+    text = main.read_text()
+    if "mod perf_samples;" in text:
+        return
+    for anchor, addition in (("mod reliability;\n", "mod perf_samples;\n"),
+                             ("        miniprofiler_ui::init(", "        perf_samples::init(cx);\n")):
+        if text.count(anchor) != 1:
+            raise RuntimeError(f"can't add the sampler to {main}: expected one {anchor!r}")
+        text = text.replace(anchor, addition + anchor)
+    main.write_text(text)
+
+
+def declare_embedded_files(source):
+    """Let Corgi's sandbox read what optimized builds embed.
+
+    corgi.toml leaves these out because development builds read them at runtime.
+    """
+    config = source / "corgi.toml"
+    text = config.read_text()
+    header = "[extra-inputs]\n"
+    if text.count(header) != 1:
+        raise RuntimeError(f"can't declare the embedded files in {config}")
+    declared = tomllib.loads(text)["extra-inputs"]
+    missing = {package: files for package, files in EMBEDDED_FILES.items() if package not in declared}
+    additions = "".join(f"{package} = {json.dumps(files)}\n" for package, files in missing.items())
+    if additions:
+        config.write_text(text.replace(header, header + additions))
+
+
+def separate_build_plan(source):
+    """Keep Corgi from building this checkout with another one's plan.
+
+    Corgi 0.1.107 reuses a plan when the manifests match, but the plan names the
+    checkout it was made for, and the build stops there.
+    """
+    manifest = source / "Cargo.toml"
+    text = manifest.read_text()
+    comment = f"# Checkout: {source}\n"
+    if comment not in text:
+        manifest.write_text(text + comment)
+
+
+def build(cache, revision):
+    commit = git("rev-parse", "--verify", f"{revision}^{{commit}}")
+    source = cache / "sources" / commit
+    if not source.exists():
+        git("worktree", "prune")
+        git("worktree", "add", "--quiet", "--detach", str(source), commit)
+    output = cache / "builds" / commit
+    output.mkdir(parents=True, exist_ok=True)
+    binary, stamp = output / "zed", output / "sampler.sha256"
+    sampler = hashlib.sha256((ROOT / SAMPLER).read_bytes()).hexdigest()
+    if binary.is_file() and stamp.is_file() and stamp.read_text() == sampler:
+        print(f"Using the earlier build of {revision} ({commit[:12]})", flush=True)
+        return {"revision": revision, "commit": commit, "binary": str(binary)}
+    add_sampler(source)
+    declare_embedded_files(source)
+    separate_build_plan(source)
+    print(f"Building {revision} ({commit[:12]})...", flush=True)
+    target = output / "target"
+    run(["systemd-run", "--user", "--scope", "--quiet", *BUILD_LIMITS, "env", "CARGO_BUILD_JOBS=8",
+         "corgi", "build", "--locked", "-p", "zed", "--profile", "release-fast",
+         "--features", "wayland-first-seat", "--target-dir", str(target)],
+        output / "build.log", cwd=source)
+    # Debug information takes several GB, and reading it from disk slows down
+    # the first start. This leaves function names for perf.
+    run(["strip", "--strip-debug", "-o", str(binary), str(target / "release-fast/zed")], output / "strip.log")
+    shutil.rmtree(target)
+    stamp.write_text(sampler)
+    return {"revision": revision, "commit": commit, "binary": str(binary)}
+
+
+class ProcessMonitor(threading.Thread):
+    """Samples a Zed's memory and main-thread CPU, even while it's frozen."""
+
+    INTERVAL = 0.1
+
+    def __init__(self, samples_path):
+        super().__init__(daemon=True)
+        self.marker = f"ZED_PERF_SAMPLES={samples_path}".encode()
+        self.pid = None
+        self.rows = []  # (unix seconds, resident MB, main-thread CPU seconds)
+        self.peak_mb = 0
+        self.stopping = threading.Event()
+
+    def find(self):
+        for entry in Path("/proc").iterdir():
+            try:
+                if (entry.name.isdigit() and self.marker in (entry / "environ").read_bytes()
+                        and (entry / "exe").resolve().name == "zed"):
+                    return int(entry.name)
+            except OSError:
+                pass
+        return None
+
+    def run(self):
+        while not self.stopping.wait(self.INTERVAL):
+            self.pid = self.pid or self.find()
+            if self.pid is None:
+                continue
+            try:
+                status = dict(line.split(":", 1) for line in Path(f"/proc/{self.pid}/status").read_text().splitlines())
+                stat = Path(f"/proc/{self.pid}/task/{self.pid}/stat").read_text().rpartition(")")[2].split()
+                resident, peak = (int(status[key].split()[0]) / 1024 for key in ("VmRSS", "VmHWM"))
+            except (OSError, KeyError):
+                return
+            self.peak_mb = max(self.peak_mb, peak)
+            self.rows.append((time.time(), resident, (int(stat[11]) + int(stat[12])) / TICKS_PER_SECOND))
+
+    def cpu_percent(self, start, end):
+        rows = [row for row in self.rows if start <= row[0] <= end]
+        if len(rows) < 2 or rows[-1][0] == rows[0][0]:
+            return None
+        return (rows[-1][2] - rows[0][2]) / (rows[-1][0] - rows[0][0]) * 100
+
+    def resident_mb(self, at, span=2):
+        rows = [row[1] for row in self.rows if at - span <= row[0] <= at]
+        return statistics.median(rows) if rows else None
+
+    def settled_at(self, after, quiet=2, threshold=10):
+        """When the main thread first went quiet after `after`, or None."""
+        rows = [row for row in self.rows if row[0] >= after]
+        first = 0
+        for last, row in enumerate(rows):
+            while row[0] - rows[first + 1][0] >= quiet if first + 1 < last else False:
+                first += 1
+            elapsed = row[0] - rows[first][0]
+            if elapsed >= quiet and (row[2] - rows[first][2]) / elapsed * 100 < threshold:
+                return rows[first][0]
+        return None
+
+
+def process_started_at(pid):
+    boot = int(next(line.split()[1] for line in Path("/proc/stat").read_text().splitlines() if line.startswith("btime")))
+    return boot + int(Path(f"/proc/{pid}/stat").read_text().rpartition(")")[2].split()[19]) / TICKS_PER_SECOND
+
+
+def read_samples(path):
+    samples = []
+    for line in path.read_text().splitlines() if path.exists() else []:
+        try:
+            samples.append(json.loads(line))
+        except json.JSONDecodeError:
+            pass  # The last line may still be being written.
+    return samples
+
+
+def counts_between(samples, start, end, name):
+    """What a histogram recorded in a period: {milliseconds: count}."""
+    before = max((sample for sample in samples if sample["unix_ms"] <= start * 1000),
+                 key=lambda sample: sample["unix_ms"], default={"windows": []})
+    after = min((sample for sample in samples if sample["unix_ms"] >= end * 1000),
+                key=lambda sample: sample["unix_ms"], default=None)
+    if after is None:
+        return None
+    counts = {}
+    for sample, sign in ((after, 1), (before, -1)):
+        holders = [sample] if name in sample else sample["windows"]
+        for holder in holders:
+            for nanoseconds, count in holder[name]:
+                counts[nanoseconds / 1e6] = counts.get(nanoseconds / 1e6, 0) + sign * count
+    return {value: count for value, count in sorted(counts.items()) if count > 0}
+
+
+def percentile(counts, percent):
+    if not counts:
+        return None
+    needed, seen = sum(counts.values()) * percent / 100, 0
+    for value, count in sorted(counts.items()):
+        seen += count
+        if seen >= needed:
+            return value
+    return None
+
+
+@dataclass
+class Session:
+    metrics: dict = field(default_factory=dict)
+    failure: str | None = None
+
+
+class Driver:
+    """Sends input to one Zed through the zed-cua-test harness."""
+
+    def __init__(self, name):
+        loader = importlib.machinery.SourceFileLoader("zedtest", str(HARNESS))
+        spec = importlib.util.spec_from_loader("zedtest", loader)
+        self.zedtest = importlib.util.module_from_spec(spec)
+        sys.dont_write_bytecode = True
+        sys.path.insert(0, str(HARNESS.parent))
+        loader.exec_module(self.zedtest)
+        self.meta_path = self.zedtest.RUNS / name / "meta.json"
+
+    @property
+    def meta(self):
+        return json.loads(self.meta_path.read_text())
+
+    def steps(self, steps):
+        for start in range(0, len(steps), 16):
+            failure = self.zedtest.send_steps(self.meta, None, steps[start:start + 16])
+            if failure:
+                raise RuntimeError(f"input failed: {failure}")
+
+    def keys(self, *keys):
+        self.steps([self.zedtest.key_step(key) for key in keys])
+
+    def type(self, text):
+        self.steps([{"tool": "type_text", "args": {"text": text}}])
+
+    def scroll(self, direction, clicks):
+        self.steps([{"tool": "scroll", "args": {"x": 600, "y": 400, "direction": direction, "amount": clicks}}])
+
+    def paced(self, *arguments):
+        """Send evenly spaced input to the private display.
+
+        The harness sends its steps in bursts, which Zed handles in one frame.
+        """
+        environment = dict(entry.split("=", 1) for entry in
+                           Path(f"/proc/{self.meta['zed_pid']}/environ").read_text().split("\0") if "=" in entry)
+        if environment.get("XDG_RUNTIME_DIR") != self.meta["runtime"]:
+            raise RuntimeError("Zed isn't on the private display")
+        subprocess.run([str(self.zedtest.ensure_virtual_devices()), *map(str, arguments)], check=True,
+                       env={name: environment[name] for name in ("XDG_RUNTIME_DIR", "WAYLAND_DISPLAY")})
+
+    def go_to_line(self, line):
+        self.keys("ctrl+g")
+        time.sleep(0.3)
+        self.type(str(line))
+        self.keys("return")
+
+
+def measure(binary, document, live_preview, output, options, opening_only=False):
+    """Run one session and return its metrics."""
+    output.mkdir(parents=True)
+    project = output / "project"
+    project.mkdir()
+    file = project / document.name
+    shutil.copyfile(document, file)
+    lines = document.read_bytes().count(b"\n")
+    settings = output / "settings.json"
+    settings.write_text(json.dumps({"markdown_live_preview": {"enabled": live_preview}}))
+    samples_path = output / "samples.jsonl"
+    name = f"perf-{os.getpid()}-{options.sessions}"
+    options.sessions += 1
+    session = Session()
+    metrics = session.metrics
+    driver = Driver(name)
+    monitor = ProcessMonitor(samples_path)
+    monitor.start()
+    try:
+        # A frozen Zed fails the harness's first screenshot, which is a result here.
+        up = subprocess.run(
+            ["systemd-run", "--user", "--scope", "--quiet", "-p", f"MemoryMax={options.memory_limit}G",
+             "-p", "MemorySwapMax=0", sys.executable, "-B", str(HARNESS), "up", "--name", name,
+             "--worktree", str(ROOT), "--binary", binary, "--project", str(project), "--open", str(file),
+             "--settings", str(settings), "--env", f"ZED_PERF_SAMPLES={samples_path}"],
+            capture_output=True, text=True, stdin=subprocess.DEVNULL)
+        (output / "up.log").write_text(up.stdout + up.stderr)
+        if monitor.pid is None:
+            raise RuntimeError(f"Zed didn't start; see {output / 'up.log'}")
+        started = process_started_at(monitor.pid)
+
+        settled = None
+        while time.time() < started + options.settle_timeout and monitor.is_alive() and settled is None:
+            time.sleep(0.25)
+            samples = read_samples(samples_path)
+            ready = samples[-1]["content_ready_ms"].get(str(file)) if samples else None
+            if ready is not None:
+                metrics["open_ms"] = ready
+                settled = monitor.settled_at(started + ready / 1000)
+        def expect_running():
+            if not monitor.is_alive():
+                raise RuntimeError(f"Zed was killed or crashed at {monitor.peak_mb:.0f} MB")
+
+        expect_running()
+        if settled is None:
+            raise RuntimeError(f"didn't settle in {options.settle_timeout} s, reached {monitor.peak_mb:.0f} MB")
+        appeared = next((sample["unix_ms"] for sample in read_samples(samples_path)
+                         if any(editor["blocks"] for editor in sample["editors"])), None)
+        if appeared:
+            metrics["first_block_sample_ms"] = appeared - started * 1000
+        metrics["settle_ms"] = max(0, settled - started - metrics["open_ms"] / 1000) * 1000
+
+        if opening_only:
+            return session
+
+        def phase(action, pause=1):
+            start = time.time()
+            action()
+            time.sleep(pause)
+            return start, time.time()
+
+        def shown():
+            """What the editor shows, sampled after this call."""
+            now, deadline = time.time() * 1000, time.time() + 30
+            while time.time() < deadline and monitor.is_alive():
+                for sample in reversed(read_samples(samples_path)):
+                    if sample["unix_ms"] > now:
+                        return next(editor for editor in sample["editors"] if editor["path"] == str(file))
+                time.sleep(0.1)
+            raise RuntimeError("Zed stopped responding")
+
+        def expect(condition, problem):
+            if not condition:
+                raise RuntimeError(problem)
+
+        def expect_preview(where):
+            # A screen can happen to have no blocks, so look at a few.
+            for _ in range(8):
+                blocks = shown()["blocks"]
+                if bool(blocks) == live_preview:
+                    return
+                expect(live_preview, f"there are blocks {where} with the live preview off")
+                driver.scroll("down", 5)
+            raise RuntimeError(f"the live preview shows nothing {where}")
+
+        def wait_for_counts(period, name="dirty_to_present"):
+            deadline = time.time() + 30
+            while (counts := counts_between(read_samples(samples_path), *period, name)) is None:
+                if time.time() > deadline or not monitor.is_alive():
+                    raise RuntimeError("Zed stopped responding")
+                time.sleep(0.25)
+            return counts
+
+        # Opening can end with a last background read, which isn't idling.
+        time.sleep(10)
+        start, end = phase(lambda: time.sleep(options.idle_seconds))
+        expect_running()
+        first, last = monitor.resident_mb(start), monitor.resident_mb(end)
+        metrics["settled_mb"] = last
+        metrics["idle_growth_mb_per_minute"] = (last - first) / (end - start) * 60
+        metrics["idle_cpu_percent"] = monitor.cpu_percent(start, end)
+
+        expect_preview("after opening")
+        top = shown()["top_line"]
+
+        scrolls = LARGE_SCROLLS if lines > 5000 else SMALL_SCROLLS
+        sent = sum(count for _, count in scrolls)
+
+        def scroll():
+            for distance, count in scrolls:
+                driver.paced("scroll", distance, count, SCROLL_INTERVAL_MS)
+
+        period = phase(scroll)
+        counts, draws = wait_for_counts(period, "input_latency"), wait_for_counts(period, "draw")
+        total = sum(counts.values())
+        lowest = max(editor["top_line"] for sample in read_samples(samples_path)
+                     if period[0] * 1000 <= sample["unix_ms"] <= period[1] * 1000
+                     for editor in sample["editors"] if editor["path"] == str(file))
+        expect(lowest - top >= min(1000, lines // 8), f"scrolling moved only {lowest - top} lines")
+        expect(total >= sent // 10, f"only {total} frames responded to {sent} movements")
+        expect_preview("after scrolling")
+        metrics["scroll_frame_shortfall_percent"] = max(0, sent - total) / sent * 100
+        metrics["scroll_delay_max_ms"] = max(wait_for_counts(period, "main_thread_delays"))
+        metrics["scroll_draw_p95_ms"] = percentile(draws, 95)
+        metrics["scroll_p95_ms"] = percentile(counts, 95)
+        metrics["scroll_over_33ms_percent"] = sum(count for value, count in counts.items() if value > 33) / max(total, 1) * 100
+        metrics["scroll_max_ms"] = max(counts, default=None)
+
+        def jump():
+            for line in (lines // 2, lines // 4, lines * 3 // 4, lines - 5, 10):
+                driver.go_to_line(line)
+                time.sleep(0.5)
+                # The cursor can't stop inside a rendered table.
+                expect(abs(shown()["caret_line"] + 1 - line) <= 10, f"Go to Line didn't reach line {line}")
+                driver.scroll("down", 10)
+
+        metrics["jump_max_ms"] = max(wait_for_counts(phase(jump)), default=None)
+        driver.go_to_line(lines // 2)
+        time.sleep(1)
+        expect_preview("after jumping")
+        time.sleep(5)
+        metrics["scroll_growth_mb"] = monitor.resident_mb(time.time()) - metrics["settled_mb"]
+
+        driver.go_to_line(lines // 2)
+        time.sleep(1)
+        before = shown()
+        presses = min(KEYS, lines // 4)
+        counts = wait_for_counts(phase(lambda: driver.paced("keys", KEY_INTERVAL_MS, *[DOWN_KEY_CODE] * presses)), "input_latency")
+        moved = shown()["caret_line"] - before["caret_line"]
+        expect(moved >= presses * 0.9, f"{presses} presses of Down moved the cursor {moved} lines")
+        expect(sum(counts.values()) >= presses * 0.8, "too few samples for moving the cursor")
+        metrics["cursor_p95_ms"] = percentile(counts, 95)
+        # What an edit costs depends on the text around it, and Down moves
+        # differently over rendered blocks. Prose is never rendered as a block.
+        target = prose_line(document, lines // 2)
+        driver.go_to_line(target)
+        time.sleep(1)
+        driver.keys("end")
+        before = shown()
+        expect(before["caret_line"] + 1 == target, f"the cursor is on line {before['caret_line'] + 1} instead of {target}")
+        text = ("typing in the file " * KEYS)[:KEYS]
+        codes = [KEY_CODES[character] for character in text]
+        expected = before["text_length"] + KEYS
+
+        def type_text():
+            driver.paced("keys", KEY_INTERVAL_MS, *codes)
+            deadline = time.time() + 60
+            while shown()["text_length"] < expected:
+                expect(time.time() < deadline, "the typed text didn't appear")
+
+        period = phase(type_text)
+        counts = wait_for_counts(period, "input_latency")
+        metrics["type_frame_shortfall_percent"] = max(0, KEYS - sum(counts.values())) / KEYS * 100
+        metrics["type_delay_max_ms"] = max(wait_for_counts(period, "main_thread_delays"))
+        metrics["type_p95_ms"] = percentile(counts, 95)
+        metrics["type_p99_ms"] = percentile(counts, 99)
+        driver.zedtest.take_shot(driver.meta, None, "end")
+    except (RuntimeError, driver.zedtest.Failure, OSError, subprocess.CalledProcessError) as error:
+        session.failure = str(error).splitlines()[0]
+        if monitor.pid is not None and not monitor.is_alive():
+            session.failure = f"Zed was killed or crashed at {monitor.peak_mb:.0f} MB"
+    finally:
+        monitor.stopping.set()
+        monitor.join()
+        metrics["peak_mb"] = monitor.peak_mb
+        try:
+            shutil.copytree(Path(driver.meta["runtime"]) / "artifacts", output / "screenshots")
+        except (OSError, KeyError):
+            pass
+        subprocess.run([sys.executable, "-B", str(HARNESS), "--run", name, "down", "--purge"],
+                       capture_output=True, stdin=subprocess.DEVNULL)
+        (output / "session.json").write_text(json.dumps(
+            {"metrics": metrics, "failure": session.failure, "process": monitor.rows}, indent=1))
+    return session
+
+
+def summarize(sessions):
+    """The median of each metric. One failed repetition fails the whole case."""
+    failures = [session.failure for session in sessions if session.failure]
+    names = {name for session in sessions for name in session.metrics}
+    values = {name: [session.metrics[name] for session in sessions if session.metrics.get(name) is not None] for name in names}
+    return {"failure": failures[0] if failures else None,
+            "metrics": {name: statistics.median(found) for name, found in values.items() if found},
+            "range": {name: (min(found), max(found)) for name, found in values.items() if found}}
+
+
+def add_comparisons(preview_on, preview_off):
+    for metric, source in (("open_extra_ms", "open_ms"), ("peak_extra_mb", "peak_mb"),
+                           ("settle_extra_ms", "settle_ms"), ("idle_cpu_extra_percent", "idle_cpu_percent"),
+                           ("scroll_p95_extra_ms", "scroll_p95_ms"), ("type_p95_extra_ms", "type_p95_ms"),
+                           ("cursor_p95_extra_ms", "cursor_p95_ms")):
+        if source in preview_on["metrics"] and source in preview_off["metrics"]:
+            preview_on["metrics"][metric] = preview_on["metrics"][source] - preview_off["metrics"][source]
+
+
+def show(value):
+    return "–" if value is None else f"{value:,.1f}"
+
+
+def report(revisions, cases, output, options):
+    """Write REPORT.md and return whether every check passed."""
+    base, candidate = revisions
+    passed = True
+    text = [f"# Live preview: `{base['commit'][:12]}` compared with `{candidate['commit'][:12]}`", "",
+            f"{options.repetitions} repetition(s), medians. Memory limit {options.memory_limit} GB. "
+            "Brackets show the lowest and highest repetition.", ""]
+
+    def table(case, rows):
+        nonlocal passed
+        old, new = case["results"]
+        for label, result in (("Base", old), ("Candidate", new)):
+            if result["failure"]:
+                text.append(f"**{label} did not finish:** {result['failure']}.")
+                text.append("")
+        text.extend(["| Measurement | Base | Candidate | Goal | Result |", "| --- | ---: | ---: | ---: | --- |"])
+        for metric, description, goal, check in rows:
+            before, after = (result["metrics"].get(metric) for result in (old, new))
+            low_high = new["range"].get(metric)
+            spread = f" [{show(low_high[0])}, {show(low_high[1])}]" if low_high and options.repetitions > 1 else ""
+            good = after is not None and check(before, after)
+            passed &= good
+            text.append(f"| {description} | {show(before)} | {show(after)}{spread} | {goal(before)} | {'pass' if good else '**FAIL**'} |")
+        passed &= new["failure"] is None
+        text.append("")
+
+    for case in cases:
+        text += [f"## {case['title']}", ""]
+        if case["control"]:
+            def allowed(before, floor):
+                return None if before is None else before + max(before * CONTROL_TOLERANCE, floor)
+            table(case, [(metric, f"`{metric}`", lambda before, floor=floor: "≤ " + show(allowed(before, floor)),
+                          lambda before, after, floor=floor: before is None or after <= allowed(before, floor))
+                         for metric, floor in CONTROL_TOLERANCES])
+        else:
+            table(case, [(metric, description, lambda _, limit=limit: f"≤ {limit}", lambda _, after, limit=limit: after <= limit)
+                         for metric, limit, description in GOALS])
+            old, new = (result["metrics"] for result in case["results"])
+            text.pop()
+            text.extend(f"| {description} | {show(old.get(metric))} | {show(new.get(metric))} | – | – |"
+                        for metric, description in DETAILS)
+            text.append("")
+    text.insert(2, f"**{'Every check passed.' if passed else 'Some checks failed.'}**\n")
+    (output / "REPORT.md").write_text("\n".join(text))
+    (output / "summary.json").write_text(json.dumps({"revisions": revisions, "cases": cases, "passed": passed}, indent=2))
+    return passed
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("base")
+    parser.add_argument("candidate")
+    parser.add_argument("--quick", action="store_true", help="one repetition instead of three")
+    parser.add_argument("--repetitions", type=int, default=3)
+    parser.add_argument("--doc", type=Path, action="append", default=[], help="also measure this Markdown file")
+    parser.add_argument("--memory-limit", type=int, default=8, help="GB for each Zed (default 8)")
+    parser.add_argument("--settle-timeout", type=int, default=120, help="seconds to wait for a file to finish opening")
+    parser.add_argument("--idle-seconds", type=int, default=60)
+    parser.add_argument("--cache", type=Path, default=ROOT / "target/live-preview-perf")
+    options = parser.parse_args()
+    if options.quick:
+        options.repetitions = 1
+    options.sessions = 0
+    cache = options.cache.resolve()
+    cache.mkdir(parents=True, exist_ok=True)
+    lock = (cache / "lock").open("w")
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        sys.exit(f"another comparison is using {cache}")
+    output = cache / "runs" / time.strftime("%Y%m%d-%H%M%S")
+    output.mkdir(parents=True)
+
+    revisions = [build(cache, revision) for revision in (options.base, options.candidate)]
+    large, small = output / "large.md", output / "small.md"
+    large.write_text(generate_document(LARGE_LINES))
+    small.write_text(generate_document(SMALL_LINES))
+    cases = []
+    for document in [large, *(path.resolve(strict=True) for path in options.doc)]:
+        cases += [{"title": f"{document.name}, live preview on", "document": document, "live_preview": True, "control": False},
+                  {"title": f"{document.name}, live preview off (control)", "document": document, "live_preview": False, "control": True}]
+    cases.append({"title": "small.md, live preview on (control)", "document": small, "live_preview": True, "control": True})
+
+    print("Starting each build once, so that neither is measured reading it from disk", flush=True)
+    for side, revision in enumerate(revisions):
+        measure(revision["binary"], small, True, output / f"warm-up-{('base', 'candidate')[side]}", options, opening_only=True)
+
+    sessions = [([], []) for _ in cases]
+    for repetition in range(options.repetitions):
+        for number, case in enumerate(cases):
+            # Alternating the order spreads drift in the machine's load over both.
+            for side in (0, 1) if repetition % 2 == 0 else (1, 0):
+                print(f"[{repetition + 1}/{options.repetitions}] {('base', 'candidate')[side]}: {case['title']}", flush=True)
+                session = measure(revisions[side]["binary"], case["document"], case["live_preview"],
+                                  output / f"{number}-{repetition}-{('base', 'candidate')[side]}", options)
+                if session.failure:
+                    print(f"    {session.failure}", flush=True)
+                sessions[number][side].append(session)
+    for case, sides in zip(cases, sessions):
+        case["results"] = [summarize(side) for side in sides]
+        case["document"] = str(case["document"])
+    for on, off in zip(cases[::2], cases[1::2]):
+        for with_preview, without in zip(on["results"], off["results"]):
+            add_comparisons(with_preview, without)
+    passed = report(revisions, cases, output, options)
+    print(f"{'Every check passed' if passed else 'Some checks failed'}: {output / 'REPORT.md'}")
+    return 0 if passed else 1
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except (RuntimeError, subprocess.CalledProcessError) as error:
+        sys.exit(str(error))

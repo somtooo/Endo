@@ -29,6 +29,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <time.h>
 #include <unistd.h>
 #include <wayland-client.h>
 #include <xkbcommon/xkbcommon.h>
@@ -36,9 +37,11 @@
 static const struct wl_interface keyboard_interface;
 static const struct wl_interface pointer_interface;
 static const struct wl_interface *keyboard_types[] = {&wl_seat_interface, &keyboard_interface};
-static const struct wl_message keyboard_requests[] = {{"keymap", "uhu", NULL}};
+static const struct wl_message keyboard_requests[] = {
+    {"keymap", "uhu", NULL}, {"key", "uuu", NULL}
+};
 static const struct wl_interface keyboard_interface = {
-    "zwp_virtual_keyboard_v1", 1, 1, keyboard_requests, 0, NULL
+    "zwp_virtual_keyboard_v1", 1, 2, keyboard_requests, 0, NULL
 };
 static const struct wl_message keyboard_manager_requests[] = {
     {"create_virtual_keyboard", "on", keyboard_types}
@@ -47,8 +50,12 @@ static const struct wl_interface keyboard_manager_interface = {
     "zwp_virtual_keyboard_manager_v1", 1, 1, keyboard_manager_requests, 0, NULL
 };
 static const struct wl_interface *pointer_types[] = {&wl_seat_interface, &pointer_interface};
+static const struct wl_message pointer_requests[] = {
+    {"motion", "uff", NULL}, {"motion_absolute", "uuuuu", NULL}, {"button", "uuu", NULL},
+    {"axis", "uuf", NULL}, {"frame", "", NULL}, {"axis_source", "u", NULL}, {"axis_stop", "uu", NULL}
+};
 static const struct wl_interface pointer_interface = {
-    "zwlr_virtual_pointer_v1", 1, 0, NULL, 0, NULL
+    "zwlr_virtual_pointer_v1", 1, 7, pointer_requests, 0, NULL
 };
 static const struct wl_message pointer_manager_requests[] = {
     {"create_virtual_pointer", "?on", pointer_types}
@@ -80,7 +87,69 @@ static void on_remove(void *data, struct wl_registry *registry, uint32_t name) {
 
 static const struct wl_registry_listener registry_listener = {on_global, on_remove};
 
-int main(void) {
+static uint32_t milliseconds(void) {
+    struct timespec now;
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    return (uint32_t)(now.tv_sec * 1000 + now.tv_nsec / 1000000);
+}
+
+/* Sleeps until a deadline, so that the time spent sending doesn't add up. */
+static void wait_for_next(struct timespec *next, long interval_ms) {
+    next->tv_nsec += interval_ms * 1000000;
+    next->tv_sec += next->tv_nsec / 1000000000;
+    next->tv_nsec %= 1000000000;
+    while (clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, next, NULL) == EINTR) {}
+}
+
+/* Touchpad scrolling at the middle of the screen, `distance` pixels every `interval_ms`. */
+static int scroll(struct wl_display *display, struct wl_proxy *pointer, double distance, int count, long interval_ms) {
+    /* A move to where the pointer already is wouldn't enter the window there. */
+    for (uint32_t extent = 3; extent > 1; extent--) {
+        wl_proxy_marshal_flags(pointer, 1, NULL, 1, 0, milliseconds(), 1, 1, extent, extent);
+        wl_proxy_marshal_flags(pointer, 4, NULL, 1, 0);
+        if (wl_display_roundtrip(display) < 0)
+            return 5;
+        usleep(100000);
+    }
+    struct timespec next;
+    clock_gettime(CLOCK_MONOTONIC, &next);
+    for (int index = 0; index < count; index++) {
+        wl_proxy_marshal_flags(pointer, 5, NULL, 1, 0, WL_POINTER_AXIS_SOURCE_FINGER);
+        wl_proxy_marshal_flags(pointer, 3, NULL, 1, 0, milliseconds(), WL_POINTER_AXIS_VERTICAL_SCROLL,
+                               wl_fixed_from_double(distance));
+        wl_proxy_marshal_flags(pointer, 4, NULL, 1, 0);
+        if (wl_display_flush(display) < 0)
+            return 5;
+        wait_for_next(&next, interval_ms);
+    }
+    wl_proxy_marshal_flags(pointer, 5, NULL, 1, 0, WL_POINTER_AXIS_SOURCE_FINGER);
+    wl_proxy_marshal_flags(pointer, 6, NULL, 1, 0, milliseconds(), WL_POINTER_AXIS_VERTICAL_SCROLL);
+    wl_proxy_marshal_flags(pointer, 4, NULL, 1, 0);
+    return wl_display_roundtrip(display) < 0 ? 5 : 0;
+}
+
+/* Presses each evdev key code in turn, one every `interval_ms`. */
+static int press_keys(struct wl_display *display, struct wl_proxy *keyboard, long interval_ms, int count, char **codes) {
+    struct timespec next;
+    clock_gettime(CLOCK_MONOTONIC, &next);
+    for (int index = 0; index < count; index++) {
+        uint32_t code = (uint32_t)strtoul(codes[index], NULL, 10);
+        wl_proxy_marshal_flags(keyboard, 1, NULL, 1, 0, milliseconds(), code, WL_KEYBOARD_KEY_STATE_PRESSED);
+        wl_proxy_marshal_flags(keyboard, 1, NULL, 1, 0, milliseconds(), code, WL_KEYBOARD_KEY_STATE_RELEASED);
+        if (wl_display_flush(display) < 0)
+            return 5;
+        wait_for_next(&next, interval_ms);
+    }
+    return wl_display_roundtrip(display) < 0 ? 5 : 0;
+}
+
+/*
+ * Without arguments, provides the devices until the display closes. Otherwise
+ * sends evenly paced input and exits:
+ *   virtual-devices scroll DISTANCE COUNT INTERVAL_MS
+ *   virtual-devices keys INTERVAL_MS CODE...
+ */
+int main(int argc, char **argv) {
     struct wl_display *display = wl_display_connect(NULL);
     if (!display) {
         fprintf(stderr, "cannot connect to private Wayland display\n");
@@ -129,6 +198,14 @@ int main(void) {
     xkb_context_unref(context);
     if (wl_display_roundtrip(display) < 0)
         return 5;
+    if (argc == 5 && strcmp(argv[1], "scroll") == 0)
+        return scroll(display, pointer, atof(argv[2]), atoi(argv[3]), atol(argv[4]));
+    if (argc > 3 && strcmp(argv[1], "keys") == 0)
+        return press_keys(display, keyboard, atol(argv[2]), argc - 3, argv + 3);
+    if (argc > 1) {
+        fprintf(stderr, "unknown arguments\n");
+        return 6;
+    }
     puts("virtual pointer and keyboard ready");
     fflush(stdout);
     while (wl_display_dispatch(display) >= 0) {}

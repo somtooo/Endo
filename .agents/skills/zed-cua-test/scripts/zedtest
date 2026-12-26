@@ -443,7 +443,7 @@ def merged(base, override):
     return result
 
 
-def write_zed_wrapper(run_dir, binary, settings, environment):
+def write_zed_wrapper(run_dir, binary, settings, environment, files=()):
     (run_dir / "settings.json").write_text(json.dumps(settings, indent=2))
     lines = [
         "#!/bin/sh",
@@ -451,7 +451,7 @@ def write_zed_wrapper(run_dir, binary, settings, environment):
         'mkdir -p "$2/config" && cp ' + sh_quote(run_dir / "settings.json") + ' "$2/config/settings.json"',
     ]
     lines += [f"export {key}={sh_quote(value)}" for key, value in environment.items()]
-    lines.append(f'exec {sh_quote(binary)} "$@"')
+    lines.append(" ".join([f'exec {sh_quote(binary)} "$@"', *(sh_quote(file) for file in files)]))
     wrapper = run_dir / "zed-wrapper"
     wrapper.write_text("\n".join(lines) + "\n")
     wrapper.chmod(0o700)
@@ -516,9 +516,9 @@ def up(args):
             "state": "starting", "shots": 0}
     save_meta(meta)
     try:
-        if not args.no_build:
+        if not args.no_build and not args.binary:
             build_zed(worktree, run_dir / "build.log")
-        binary = zed_binary(worktree)
+        binary = Path(args.binary).resolve() if args.binary else zed_binary(worktree)
         if not binary.is_file():
             raise Failure(f"{binary} doesn't exist; run without --no-build")
         # Debug builds read assets from their checkout, so the binary runs in
@@ -541,7 +541,7 @@ def up(args):
             settings["session"] = {"trust_all_worktrees": False}
         if args.settings:
             settings = merged(settings, json.loads(Path(args.settings).read_text()))
-        environment = {"RUST_LOG": args.rust_log}
+        environment = {"RUST_LOG": args.rust_log, **dict(item.split("=", 1) for item in args.env)}
         if args.opencode == "private":
             meta["opencode"] = start_private_opencode(run_dir, not args.no_logins)
             save_meta(meta)
@@ -553,7 +553,8 @@ def up(args):
         # the global OpenCode config the private service reads.
         if "config_home" in meta.get("opencode", {}):
             environment["XDG_CONFIG_HOME"] = meta["opencode"]["config_home"]
-        wrapper = write_zed_wrapper(run_dir, binary, settings, environment)
+        files = [Path(file).resolve(strict=True) for file in args.open]
+        wrapper = write_zed_wrapper(run_dir, binary, settings, environment, files)
 
         cage = tools["cage"]
         command = [sys.executable, "-B", str(SCRIPTS / "headless.py"), "run", "--acknowledge-isolated-test", "--keep",
@@ -1032,6 +1033,12 @@ def main():
     start.add_argument("--no-build", action="store_true",
                        help="use the existing target/debug/zed; only right after `zedtest build`, since a plain "
                             "`cargo run` builds without the input feature the harness needs")
+    start.add_argument("--binary", help="run this Zed instead of building the worktree's; it needs the "
+                                        "wayland-first-seat feature")
+    start.add_argument("--open", action="append", default=[], metavar="FILE",
+                       help="open this file at startup, next to the project (repeatable)")
+    start.add_argument("--env", action="append", default=[], metavar="KEY=VALUE",
+                       help="set an environment variable for Zed (repeatable)")
     start.add_argument("--rust-log", default="info", help="RUST_LOG for Zed")
     start.add_argument("--timeout", type=float, default=120, help="seconds for each startup step")
     commands.add_parser("build", help="only build the worktree's Zed").add_argument("--worktree")

@@ -10,6 +10,12 @@ use std::{
 };
 use workspace::searchable::{SearchToken, SearchableItem as _};
 
+fn extract_markers(editor: &Editor, cx: &App) -> Option<MarkerSet> {
+    let (buffer, snapshot) = markdown_snapshots(editor, cx)?;
+    let rows = 0..snapshot.max_point().row + 1;
+    Some(extract_markers_in_rows(&buffer, &snapshot, &[rows]))
+}
+
 fn init_test(cx: &mut TestAppContext) {
     cx.update(|cx| {
         zlog::init_test();
@@ -5778,7 +5784,7 @@ async fn test_quote_waits_for_parse_and_reuses_renderer(cx: &mut TestAppContext)
             .values()
             .next()
             .unwrap()
-            .1
+            .markdown
             .entity_id();
         for row in [3, 4] {
             editor.change_selections(Default::default(), window, cx, |selections| {
@@ -5786,7 +5792,7 @@ async fn test_quote_waits_for_parse_and_reuses_renderer(cx: &mut TestAppContext)
             });
             apply_decorations(editor, cx);
             let addon = editor.addon::<LivePreviewAddon>().unwrap();
-            let markdown = &addon.markdown_blocks.values().next().unwrap().1;
+            let markdown = &addon.markdown_blocks.values().next().unwrap().markdown;
             assert_eq!(markdown.entity_id(), renderer);
             assert!(!markdown.read(cx).is_parsing());
             assert_eq!(addon.applied_blocks.len(), usize::from(row == 4));
@@ -5861,7 +5867,7 @@ async fn test_commonmark_quote_structure_and_reveal(cx: &mut TestAppContext) {
             let addon = editor.addon::<LivePreviewAddon>().unwrap();
             let mut paragraph_count = 0;
             let mut quote_count = 0;
-            for (_, markdown, _) in addon.markdown_blocks.values() {
+            for CachedMarkdownRenderer { markdown, .. } in addon.markdown_blocks.values() {
                 for (_, event) in markdown.read(cx).parsed_markdown().events.iter() {
                     match event {
                         MarkdownEvent::Start(MarkdownTag::Paragraph) => paragraph_count += 1,
@@ -6608,4 +6614,571 @@ async fn test_table_cell_math_is_rendered(cx: &mut TestAppContext) {
         formula.right() <= label.left(),
         "the label must follow the formula, got formula={formula:?} label={label:?}"
     );
+}
+
+std::thread_local! {
+    pub(super) static VISITED_CHILDREN: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// A document with every kind of construct, some nested and some spanning many
+/// rows, repeated until it is long enough to be decorated in part.
+fn long_document(repetitions: usize) -> String {
+    let long_fence = (0..90)
+        .map(|line| format!("line {line} | with a pipe\n"))
+        .collect::<String>();
+    let mut document = String::from("---\ntitle: Long\n---\n\n");
+    for index in 0..repetitions {
+        document.push_str(&format!(
+            indoc::indoc! {"
+                # Heading {index} with **bold**
+
+                Prose *with* `code`, [a link](https://example.com), [[Note|alias]], ==marked==,
+                #tag, a footnote[^{index}], [@key{index}; @other], $x^2$ and [text][far].
+
+                - item
+                  - [ ] nested task
+                    > quote in a list with `code`
+                    >
+                    > ```
+                    > fence in the quote
+                    > ```
+                1. ordered
+
+                | A | B |
+                | --- | --- |
+                | **x** | ![i](a.png) |
+                prose | with a pipe
+
+                > a quote
+                > | A | B |
+                > | - | - |
+                > | 1 | 2 |
+
+                > [!note] Callout
+                > body
+
+                ![image](a.png)
+
+                $$
+                y = {index}
+                $$
+
+                Setext {index}
+                ---
+
+                <div>
+                html
+                </div>
+
+                ***
+
+                ```text
+                {fence}```
+
+                [^{index}]: definition
+                [ref{index}]: https://example.com/{index}
+
+            "},
+            index = index,
+            fence = long_fence,
+        ));
+    }
+    document.push_str("Last line\n\n[far]: https://example.com/far\n\n");
+    // The grammar ends this table at its empty row and misreads what follows.
+    document.push_str("| A | B |\n| --- | --- |\n|  |  |\n| 1 | 2 |\n| 3 | 4 |\n");
+    document
+}
+
+#[gpui::test]
+async fn test_reading_some_rows_finds_what_reading_the_document_finds(cx: &mut TestAppContext) {
+    let mut cx = markdown_test_context(cx).await;
+    cx.set_state(&format!("ˇ{}", long_document(3)));
+    cx.executor().run_until_parked();
+    cx.update_editor(|editor, _, cx| {
+        let (buffer, snapshot) = markdown_snapshots(editor, cx).unwrap();
+        let describe = |markers: &MarkerSet| {
+            let mut found = Vec::new();
+            for block in &markers.blocks {
+                let kind = std::mem::discriminant(&block.kind);
+                found.push((
+                    offset_pair(&block.range, &snapshot),
+                    format!(
+                        "{kind:?} {} {}",
+                        block.height_estimate, block.indent_columns
+                    ),
+                ));
+            }
+            for marker in &markers.inline {
+                found.push((
+                    offset_pair(&marker.range, &snapshot),
+                    format!("inline {}", marker_content_key(&marker.kind)),
+                ));
+            }
+            for (name, ranges) in [
+                ("strikethrough", &markers.strikethrough),
+                ("italic", &markers.italic),
+                ("bold", &markers.bold),
+                ("link", &markers.link_text),
+                ("definition", &markers.definition_ranges),
+                ("ordered", &markers.ordered_markers),
+                ("citation", &markers.citations),
+                ("group", &markers.citation_groups),
+                ("bare", &markers.bare_citations),
+                ("highlight", &markers.highlights),
+                ("tag", &markers.tags),
+                ("code", &markers.code),
+            ] {
+                found.extend(
+                    ranges
+                        .iter()
+                        .map(|range| (offset_pair(range, &snapshot), name.to_string())),
+                );
+            }
+            found.into_iter().collect::<HashSet<_>>()
+        };
+        let row_count = snapshot.max_point().row + 1;
+        let everything = describe(&extract_markers(editor, cx).unwrap());
+        assert!(everything.len() > 150, "{}", everything.len());
+        for start in 0..row_count {
+            for length in [1, 2, 7, 60] {
+                let rows = start..(start + length).min(row_count);
+                let found = describe(&extract_markers_in_rows(
+                    &buffer,
+                    &snapshot,
+                    std::slice::from_ref(&rows),
+                ));
+                let extra = found.difference(&everything).collect::<Vec<_>>();
+                assert!(extra.is_empty(), "only found in {rows:?}: {extra:?}");
+                let missing = everything
+                    .difference(&found)
+                    .filter(|((start, end), _)| {
+                        let row_of = |offset| MultiBufferOffset(offset).to_point(&snapshot).row;
+                        row_of(*start) < rows.end && rows.start <= row_of(*end)
+                    })
+                    .collect::<Vec<_>>();
+                assert!(missing.is_empty(), "not found in {rows:?}: {missing:?}");
+            }
+        }
+    });
+}
+
+fn applied_block_rows(cx: &mut EditorTestContext) -> Vec<Range<u32>> {
+    cx.update_editor(|editor, _, cx| {
+        let snapshot = editor.buffer().read(cx).snapshot(cx);
+        let addon = editor.addon::<LivePreviewAddon>().unwrap();
+        let mut rows = addon
+            .applied_blocks
+            .iter()
+            .map(|block| resolved_rows(&block.range, &snapshot))
+            .collect::<Vec<_>>();
+        rows.sort_by_key(|rows| rows.start);
+        rows
+    })
+}
+
+/// The buffer row at the top of the screen, counting into a block that has
+/// replaced its source.
+fn top_buffer_row(cx: &mut EditorTestContext) -> u32 {
+    cx.update_editor(|editor, _, cx| {
+        let snapshot = editor.display_snapshot(cx);
+        let top = editor.scroll_position(cx).y as u32;
+        let point = editor::DisplayPoint::new(editor::display_map::DisplayRow(top), 0);
+        let row = snapshot.display_point_to_point(point, text::Bias::Left).row;
+        row + top - Point::new(row, 0).to_display_point(&snapshot).row().0
+    })
+}
+
+fn scroll_to_buffer_row(cx: &mut EditorTestContext, row: u32) {
+    cx.update_editor(|editor, window, cx| {
+        let snapshot = editor.display_snapshot(cx);
+        let row = Point::new(row, 0).to_display_point(&snapshot).row();
+        editor.set_scroll_position(gpui::point(0., f64::from(row.0)), window, cx);
+    });
+}
+
+#[gpui::test]
+async fn test_only_rows_around_the_screen_are_decorated(cx: &mut TestAppContext) {
+    let mut cx = markdown_test_context(cx).await;
+    let document = long_document(40);
+    let row_count = document.lines().count() as u32;
+    cx.set_state(&format!("ˇ{document}"));
+    cx.executor().run_until_parked();
+
+    let at_top = applied_block_rows(&mut cx);
+    assert!(at_top.iter().any(|rows| rows.start < 30), "{at_top:?}");
+    assert!(at_top.iter().all(|rows| rows.end < 1000), "{at_top:?}");
+
+    let middle = row_count / 2;
+    scroll_to_buffer_row(&mut cx, middle);
+    cx.executor().run_until_parked();
+    let in_middle = applied_block_rows(&mut cx);
+    assert!(
+        in_middle
+            .iter()
+            .any(|rows| rows.start < middle + 30 && middle < rows.end),
+        "{in_middle:?}"
+    );
+    assert!(
+        in_middle
+            .iter()
+            .all(|rows| middle.abs_diff(rows.start) < 1000),
+        "{in_middle:?}"
+    );
+
+    scroll_to_buffer_row(&mut cx, 0);
+    cx.executor().run_until_parked();
+    let back_at_top = applied_block_rows(&mut cx);
+    assert!(
+        at_top.iter().all(|rows| back_at_top.contains(rows)),
+        "{back_at_top:?}"
+    );
+    assert!(
+        back_at_top.iter().all(|rows| rows.end < 1000),
+        "{back_at_top:?}"
+    );
+}
+
+#[gpui::test]
+async fn test_rendering_a_block_keeps_the_line_at_the_top_of_the_screen(cx: &mut TestAppContext) {
+    let mut cx = markdown_test_context(cx).await;
+    let document = long_document(40);
+    let row = document
+        .lines()
+        .enumerate()
+        .filter(|(_, line)| *line == "line 70 | with a pipe")
+        .nth(20)
+        .unwrap()
+        .0 as u32;
+    cx.set_state(&format!("ˇ{document}"));
+    cx.executor().run_until_parked();
+    scroll_to_buffer_row(&mut cx, row);
+    cx.executor().run_until_parked();
+    assert!(
+        applied_block_rows(&mut cx)
+            .iter()
+            .any(|rows| rows.start < row && row < rows.end),
+        "the code block is rendered"
+    );
+    assert_eq!(top_buffer_row(&mut cx), row);
+}
+
+#[gpui::test]
+async fn test_jumping_far_away_shows_decorated_rows(cx: &mut TestAppContext) {
+    let mut cx = markdown_test_context(cx).await;
+    let document = long_document(40);
+    let heading = document
+        .lines()
+        .position(|line| line.starts_with("# Heading 30"))
+        .unwrap() as u32;
+    cx.set_state(&format!("ˇ{document}"));
+    cx.executor().run_until_parked();
+    // Moving the caret scrolls during layout, after effects have run.
+    cx.update_editor(|editor, window, cx| {
+        editor.change_selections(
+            editor::SelectionEffects::scroll(editor::scroll::Autoscroll::center()),
+            window,
+            cx,
+            |selections| {
+                selections.select_ranges([Point::new(heading + 1, 0)..Point::new(heading + 1, 0)])
+            },
+        );
+    });
+    cx.update_editor(|editor, _, cx| {
+        let snapshot = editor.display_snapshot(cx);
+        let row = Point::new(heading, 0).to_display_point(&snapshot).row();
+        assert!(!snapshot.line(row).contains('#'), "{}", snapshot.line(row));
+        assert!(snapshot.line_style_for_row(row).is_some());
+    });
+}
+
+#[gpui::test]
+async fn test_references_resolve_from_the_rest_of_a_long_document(cx: &mut TestAppContext) {
+    let mut cx = markdown_test_context(cx).await;
+    cx.set_state(&format!("ˇ{}", long_document(40)));
+    cx.executor().run_until_parked();
+    cx.executor().advance_clock(FACTS_INTERVAL);
+    cx.executor().run_until_parked();
+    let definitions = |cx: &mut EditorTestContext| {
+        cx.update_editor(|editor, _, _| {
+            let addon = editor.addon::<LivePreviewAddon>().unwrap();
+            let markers = addon.markers.as_ref().unwrap();
+            assert!(!markers.covers_document());
+            markers.definitions.clone()
+        })
+    };
+    assert!(definitions(&mut cx).contains("[far]: https://example.com/far"));
+
+    cx.update_editor(|editor, _, cx| {
+        let text = editor.buffer().read(cx).snapshot(cx).text();
+        let position = MultiBufferOffset(text.find("[far]: ").unwrap());
+        let definition = "[later]: https://example.com/later\n";
+        editor.edit([(position..position, definition)], cx);
+    });
+    cx.executor().run_until_parked();
+    cx.executor().advance_clock(FACTS_INTERVAL);
+    cx.executor().run_until_parked();
+    assert!(definitions(&mut cx).contains("[later]: https://example.com/later"));
+}
+
+#[gpui::test]
+async fn test_deleting_a_citation_after_scrolling_away_from_it(cx: &mut TestAppContext) {
+    let mut cx = markdown_test_context(cx).await;
+    cx.set_state(&format!("Cited [@key]ˇ here\n\n{}", long_document(40)));
+    cx.executor().run_until_parked();
+    scroll_to_buffer_row(&mut cx, 3000);
+    cx.executor().run_until_parked();
+    cx.dispatch_action(editor::actions::Backspace);
+    cx.update_editor(|editor, _, cx| {
+        let text = editor.buffer().read(cx).snapshot(cx).text();
+        assert!(text.starts_with("Cited  here"), "{}", &text[..20]);
+    });
+}
+
+fn decorated_row_count(cx: &mut EditorTestContext) -> u32 {
+    cx.update_editor(|editor, _, cx| {
+        let snapshot = editor.buffer().read(cx).snapshot(cx);
+        let markers = editor
+            .addon::<LivePreviewAddon>()
+            .unwrap()
+            .markers
+            .clone()
+            .unwrap();
+        markers
+            .resolved_rows(&snapshot)
+            .iter()
+            .map(|rows| rows.end - rows.start)
+            .sum()
+    })
+}
+
+#[gpui::test]
+async fn test_large_fold_keeps_decoration_bounded(cx: &mut TestAppContext) {
+    let mut cx = markdown_test_context(cx).await;
+    let document = long_document(40);
+    let row_count = document.lines().count() as u32;
+    cx.set_state(&format!("ˇ{document}"));
+    cx.executor().run_until_parked();
+    let heading = document
+        .lines()
+        .position(|line| line.starts_with("# Heading 35"))
+        .unwrap() as u32;
+    cx.update_editor(|editor, window, cx| {
+        let fold = Point::new(5, 0)..Point::new(heading - 1, 0);
+        editor.fold_ranges(vec![fold], false, window, cx);
+    });
+    cx.executor().run_until_parked();
+    assert!(decorated_row_count(&mut cx) < row_count / 3);
+    cx.update_editor(|editor, _, cx| {
+        let snapshot = editor.display_snapshot(cx);
+        let row = Point::new(heading, 0).to_display_point(&snapshot).row();
+        assert!(row.0 < 20, "the heading after the fold is on screen");
+        assert!(!snapshot.line(row).contains('#'), "{}", snapshot.line(row));
+    });
+}
+
+#[gpui::test]
+async fn test_replacing_a_note_with_a_long_document(cx: &mut TestAppContext) {
+    let mut cx = markdown_test_context(cx).await;
+    cx.set_state("ˇShort *note*\n\n> quote\n");
+    cx.executor().run_until_parked();
+    let document = long_document(40);
+    let row_count = document.lines().count() as u32;
+    cx.update_buffer(|buffer, cx| buffer.edit([(0..buffer.len(), document)], None, cx));
+    // The rows on screen come from the last layout, so this reads what an
+    // editor in another split reads before it is next laid out.
+    cx.update_editor(|editor, _, cx| {
+        refresh_markers_and_decorations(editor, cx);
+        let snapshot = editor.buffer().read(cx).snapshot(cx);
+        let rows = editor
+            .addon::<LivePreviewAddon>()
+            .unwrap()
+            .markers
+            .as_ref()
+            .unwrap()
+            .resolved_rows(&snapshot);
+        assert!(rows.iter().all(|rows| rows.end < row_count / 3), "{rows:?}");
+    });
+    cx.executor().run_until_parked();
+    assert!(decorated_row_count(&mut cx) < row_count / 3);
+}
+
+#[gpui::test]
+async fn test_outdated_reference_list_does_not_replace_a_renamed_heading(cx: &mut TestAppContext) {
+    let mut cx = markdown_test_context(cx).await;
+    for (title, is_reference_list) in [("References", true), ("Results", false)] {
+        cx.set_state(&format!("ˇText\n\n# {title}\n"));
+        cx.executor().run_until_parked();
+        cx.update_editor(|editor, _, cx| {
+            let snapshot = editor.buffer().read(cx).snapshot(cx);
+            let mut markers = extract_markers(editor, cx).unwrap();
+            let citations = CitationRendering {
+                groups: Vec::new(),
+                references: Some((
+                    markers.blocks[0].range.clone(),
+                    BlockRenderKind::References {
+                        items: vec![("key".into(), "Work".into())],
+                        note: None,
+                    },
+                )),
+            };
+            attach_citation_rendering(&mut markers, &citations, &snapshot);
+            assert_eq!(
+                matches!(markers.blocks[0].kind, BlockRenderKind::References { .. }),
+                is_reference_list,
+                "{title}"
+            );
+        });
+    }
+}
+
+#[gpui::test]
+async fn test_next_screen_centers_a_caret_far_away(cx: &mut TestAppContext) {
+    let mut cx = markdown_test_context(cx).await;
+    cx.set_state(&format!("{}ˇplain\n", "plain text\n".repeat(5000)));
+    cx.executor().run_until_parked();
+    scroll_to_buffer_row(&mut cx, 0);
+    cx.executor().run_until_parked();
+    cx.dispatch_action(editor::actions::NextScreen);
+    cx.executor().run_until_parked();
+    cx.update_editor(|editor, _, cx| {
+        let rows_above = 5000. - editor.scroll_position(cx).y;
+        let screen = editor.visible_line_count().unwrap();
+        assert!(
+            (rows_above - screen / 2.).abs() < 2.,
+            "{rows_above} rows above the caret on a screen of {screen}"
+        );
+    });
+}
+
+#[gpui::test]
+async fn test_text_between_visible_rows_is_not_visited(cx: &mut TestAppContext) {
+    let mut cx = markdown_test_context(cx).await;
+    let mut visited = Vec::new();
+    for hidden in [2_000, 8_000] {
+        cx.set_state(&format!(
+            "ˇ# Title\n\n{}## End\n\n*last*\n",
+            "Some *text*.\n\n".repeat(hidden)
+        ));
+        cx.executor().run_until_parked();
+        cx.update_editor(|editor, _, cx| {
+            let (buffer, snapshot) = markdown_snapshots(editor, cx).unwrap();
+            let last_row = snapshot.max_point().row;
+            VISITED_CHILDREN.with(|count| count.set(0));
+            let markers =
+                extract_markers_in_rows(&buffer, &snapshot, &[0..5, last_row - 4..last_row + 1]);
+            visited.push(VISITED_CHILDREN.with(|count| count.get()));
+            let italic_rows = markers
+                .italic
+                .iter()
+                .map(|range| range.start.to_point(&snapshot).row)
+                .collect::<Vec<_>>();
+            assert!(italic_rows.contains(&2), "{italic_rows:?}");
+            assert!(italic_rows.iter().any(|row| *row >= last_row - 2));
+        });
+    }
+    assert!(
+        visited[1] <= visited[0] + 50,
+        "children visited around 2,000 and 8,000 hidden paragraphs: {visited:?}"
+    );
+}
+
+#[gpui::test]
+async fn test_pipes_outside_tables_do_not_widen_the_rows(cx: &mut TestAppContext) {
+    let mut cx = markdown_test_context(cx).await;
+    for line in ["## Entry | *open*\n", "- entry | *open*\n"] {
+        let mut visited = Vec::new();
+        for line_count in [2_000, 8_000] {
+            cx.set_state(&format!("ˇ{}", line.repeat(line_count)));
+            cx.executor().run_until_parked();
+            cx.update_editor(|editor, _, cx| {
+                let (buffer, snapshot) = markdown_snapshots(editor, cx).unwrap();
+                VISITED_CHILDREN.with(|count| count.set(0));
+                let markers = extract_markers_in_rows(&buffer, &snapshot, &[1_000..1_010]);
+                visited.push(VISITED_CHILDREN.with(|count| count.get()));
+                assert!(markers.italic.len() >= 10);
+            });
+        }
+        assert!(visited[1] <= visited[0] + 50, "{line:?}: {visited:?}");
+    }
+}
+
+#[gpui::test]
+async fn test_heading_with_a_pipe_ends_a_table(cx: &mut TestAppContext) {
+    let mut cx = markdown_test_context(cx).await;
+    // Seven hashes don't make a heading.
+    cx.set_state("ˇtext\n\nA | B\n- | -\n####### 1 | 2\n## Next | part\n");
+    cx.executor().run_until_parked();
+    cx.update_editor(|editor, _, cx| {
+        let snapshot = editor.buffer().read(cx).snapshot(cx);
+        let near = Point::new(2, 0).to_offset(&snapshot);
+        let (range, structure) = parse_table_at(&snapshot, near).unwrap();
+        assert_eq!(range.end.to_point(&snapshot).row, 4);
+        assert_eq!(structure.rows.len(), 1);
+    });
+}
+
+#[gpui::test]
+async fn test_quotes_use_edited_definitions_far_away(cx: &mut TestAppContext) {
+    use markdown::parser::{MarkdownEvent, MarkdownTag};
+
+    let mut cx = markdown_test_context(cx).await;
+    let document = format!(
+        "ˇstart\n\n> see [the *site*][far]\n\n{}[far]: https://example.com/old\n",
+        "filler text\n\n".repeat(2_000)
+    );
+    cx.set_state(&document);
+    let rendered = |cx: &mut EditorTestContext| {
+        cx.executor().advance_clock(FACTS_INTERVAL * 2);
+        cx.executor().run_until_parked();
+        cx.update_editor(|editor, _, cx| {
+            let addon = editor.addon::<LivePreviewAddon>().unwrap();
+            let block = addon
+                .applied_blocks
+                .iter()
+                .find(|block| block.source.contains("[far]"))
+                .unwrap();
+            let links = addon
+                .markdown_blocks
+                .values()
+                .filter(|block| block.source.contains("[far]"))
+                .flat_map(|block| {
+                    let parsed = block.markdown.read(cx).parsed_markdown();
+                    parsed
+                        .events()
+                        .iter()
+                        .filter_map(|(_, event)| match event {
+                            MarkdownEvent::Start(MarkdownTag::Link { dest_url, .. }) => {
+                                Some(dest_url.to_string())
+                            }
+                            _ => None,
+                        })
+                        .collect::<Vec<_>>()
+                })
+                .collect::<Vec<_>>();
+            (block.definitions.clone().unwrap(), links)
+        })
+    };
+    let (before, links) = rendered(&mut cx);
+    assert_eq!(links, ["https://example.com/old"]);
+
+    cx.update_buffer(|buffer, cx| buffer.edit([(0..0, "more ")], None, cx));
+    let (after, _) = rendered(&mut cx);
+    assert!(
+        std::ptr::eq(before.as_ptr(), after.as_ptr()),
+        "unrelated edits keep the same string"
+    );
+    cx.update_editor(|editor, _, _| {
+        let facts = editor.addon::<LivePreviewAddon>().unwrap().facts.as_ref();
+        assert!(std::ptr::eq(
+            facts.unwrap().definitions.as_ptr(),
+            before.as_ptr()
+        ));
+    });
+
+    cx.update_buffer(|buffer, cx| {
+        let start = buffer.text().find("old").unwrap();
+        buffer.edit([(start..start + 3, "new")], None, cx);
+    });
+    let (_, links) = rendered(&mut cx);
+    assert_eq!(links, ["https://example.com/new"]);
 }
