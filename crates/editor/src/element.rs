@@ -8800,7 +8800,8 @@ impl EditorRequestLayoutState {
     // we end up querying blocks for those lines too in subsequent renders.
     // Setting MAX_PREPAINT_DEPTH = 3, passes all tests. Just to be on the safe side we set it to 5, so
     // that subsequent shrinking does not lead to incorrect block placing.
-    const MAX_PREPAINT_DEPTH: usize = 5;
+    // SUZURI: One more for the retry after `Addon::visible_rows_callback`.
+    const MAX_PREPAINT_DEPTH: usize = 6;
 
     fn increment_prepaint_depth(&self) -> EditorPrepaintGuard {
         let depth = self.prepaint_depth.get();
@@ -8808,6 +8809,11 @@ impl EditorRequestLayoutState {
         EditorPrepaintGuard {
             prepaint_depth: self.prepaint_depth.clone(),
         }
+    }
+
+    // SUZURI: See `Addon::visible_rows_callback`.
+    fn is_first_prepaint(&self) -> bool {
+        self.prepaint_depth.get() == 1
     }
 
     fn has_remaining_prepaint_depth(&self) -> bool {
@@ -9169,6 +9175,42 @@ impl Element for EditorElement {
                             DisplayPoint::new(end_row, 0).to_offset(&snapshot, Bias::Right),
                         )
                     };
+
+                    // SUZURI: See `Addon::visible_rows_callback`.
+                    if !is_minimap && request_layout.is_first_prepaint() {
+                        let buffer_snapshot = snapshot.buffer_snapshot();
+                        let mut rows: Vec<Range<u32>> = Vec::new();
+                        for row in iter::once(start_anchor.to_point(buffer_snapshot).row)
+                            .chain(
+                                row_infos
+                                    .iter()
+                                    .filter_map(|info| Some(info.multibuffer_row?.0)),
+                            )
+                            .chain(iter::once(end_anchor.to_point(buffer_snapshot).row))
+                        {
+                            match rows.last_mut() {
+                                Some(last) if row <= last.end => last.end = last.end.max(row + 1),
+                                _ => rows.push(row..row + 1),
+                            }
+                        }
+                        let changed = self.editor.update(cx, |editor, cx| {
+                            let changed = editor.prepare_visible_rows(&rows, window, cx);
+                            if changed && let Some((autoscroll, local)) = autoscroll_request {
+                                editor.repeat_autoscroll(autoscroll, local);
+                            }
+                            changed
+                        });
+                        if changed {
+                            return self.prepaint(
+                                None,
+                                _inspector_id,
+                                bounds,
+                                request_layout,
+                                window,
+                                cx,
+                            );
+                        }
+                    }
 
                     let mut highlighted_rows =
                         self.editor.read(cx).highlighted_display_rows_in_range(
@@ -9576,6 +9618,13 @@ impl Element for EditorElement {
                             })
                         });
                     if renderer_widths_changed {
+                        // SUZURI: Decorating the rows an autoscroll just reached
+                        // can bring renderers that haven't been measured.
+                        if let Some((autoscroll, local)) = autoscroll_request {
+                            self.editor.update(cx, |editor, _| {
+                                editor.repeat_autoscroll(autoscroll, local);
+                            });
+                        }
                         return self.prepaint(
                             None,
                             _inspector_id,
@@ -9713,11 +9762,11 @@ impl Element for EditorElement {
                     if let Some(resized_blocks) = resized_blocks {
                         if request_layout.has_remaining_prepaint_depth() {
                             self.editor.update(cx, |editor, cx| {
-                                editor.resize_blocks(
-                                    resized_blocks,
-                                    autoscroll_request.map(|(autoscroll, _)| autoscroll),
-                                    cx,
-                                )
+                                editor.resize_blocks(resized_blocks, None, cx);
+                                // SUZURI: As above.
+                                if let Some((autoscroll, local)) = autoscroll_request {
+                                    editor.repeat_autoscroll(autoscroll, local);
+                                }
                             });
                             return self.prepaint(
                                 None,

@@ -21,19 +21,20 @@ use std::{
 
 use collections::{HashMap, HashSet};
 use editor::{
-    Addon, Editor, EditorEvent, FoldPlaceholder, HighlightKey, RowHighlightOptions, RowMotion,
+    Addon, Editor, EditorEvent, FoldPlaceholder, HighlightKey, PrepareVisibleRows,
+    RowHighlightOptions, RowMotion,
     display_map::{
         BlockId, BlockPlacement, BlockProperties, BlockStyle, Concealment, CustomBlockId,
-        RenderBlock, ToDisplayPoint as _,
+        DisplayRow, RenderBlock, ToDisplayPoint as _,
     },
 };
 use gpui::{
     App, AppContext as _, ClipboardItem, Context, ElementId, Empty, Entity, Focusable as _,
     FontWeight, HighlightStyle, Hsla, ImageSource, IntoElement, MouseButton, MouseDownEvent,
-    Resource, RetainAllImageCache, SharedString, SharedUri, StrikethroughStyle, Subscription,
+    Resource, RetainAllImageCache, SharedString, SharedUri, StrikethroughStyle, Subscription, Task,
     TextStyleRefinement, UnderlineStyle, WeakEntity, Window, actions, rems, svg,
 };
-use language::LanguageName;
+use language::{BufferSnapshot, LanguageName};
 use markdown::{HeadingLevelStyles, Markdown, MarkdownElement, MarkdownFont, MarkdownStyle};
 use math_render::{MathStyle, MathTheme};
 use multi_buffer::{
@@ -426,7 +427,7 @@ fn register_editor(editor: &mut Editor, window: Option<&mut Window>, cx: &mut Co
     // The by-lines motions keep their line count private to the editor crate, so
     // the distance is unknown here: reveal every editable quote in the direction
     // of travel. They are bound in no default keymap, and the blocks a motion
-    // does not land in are restored by the recompute its selection change triggers.
+    // does not land in are restored when its selection change updates decorations.
     for upward in [true, false] {
         let weak_editor = cx.weak_entity();
         let reveal = move |cx: &mut App| {
@@ -603,6 +604,11 @@ fn register_editor(editor: &mut Editor, window: Option<&mut Window>, cx: &mut Co
         markers: None,
         applied_blocks: Vec::new(),
         markdown_blocks: HashMap::default(),
+        parsed_blocks_waiting: false,
+        visible_rows: Vec::new(),
+        facts: None,
+        facts_refresh_requested: false,
+        facts_task: None,
         selected_image: None,
         active_cell: None,
         active_property: None,
@@ -639,7 +645,18 @@ struct LivePreviewAddon {
     image_cache: Entity<RetainAllImageCache>,
     markers: Option<Arc<MarkerSet>>,
     applied_blocks: Vec<AppliedBlock>,
-    markdown_blocks: HashMap<(usize, usize), (String, Entity<Markdown>, Subscription)>,
+    /// Renderers of the prose blocks in `markers`, by their current offsets.
+    markdown_blocks: HashMap<(usize, usize), CachedMarkdownRenderer>,
+    /// A renderer finished parsing, so its block can replace its source.
+    parsed_blocks_waiting: bool,
+    /// Buffer rows on screen at the last layout: where each run of rows starts
+    /// and how many there are. Keeping the length instead of an end means that
+    /// pasting a long text between them doesn't put all of it on screen.
+    visible_rows: Vec<(Anchor, u32)>,
+    facts: Option<DocumentFacts>,
+    /// Something changed after `facts_task` last read the document.
+    facts_refresh_requested: bool,
+    facts_task: Option<Task<()>>,
     /// The image widget currently selected (Obsidian-style click state),
     /// identified by its marker range.
     selected_image: Option<Range<Anchor>>,
@@ -688,6 +705,42 @@ struct LivePreviewAddon {
     _subscriptions: Vec<Subscription>,
 }
 
+struct CachedMarkdownRenderer {
+    range: Range<Anchor>,
+    source: String,
+    definitions: Option<SharedString>,
+    markdown: Entity<Markdown>,
+    _subscription: Subscription,
+}
+
+/// The syntax `DocumentFacts` are made from.
+struct FactSources {
+    definitions: SharedString,
+    /// Every citation group in document order, and whether it has brackets.
+    citation_groups: Vec<(Range<Anchor>, bool)>,
+    references_heading: Option<Range<Anchor>>,
+}
+
+/// What rendering any part of the document needs to know about all of it.
+struct DocumentFacts {
+    /// See `MarkerSet::definitions`.
+    definitions: SharedString,
+    citations: CitationRendering,
+}
+
+#[derive(Default)]
+struct CitationRendering {
+    /// In document order.
+    groups: Vec<RenderedCitation>,
+    references: Option<(Range<Anchor>, BlockRenderKind)>,
+}
+
+struct RenderedCitation {
+    range: Range<Anchor>,
+    source: String,
+    rendered: SharedString,
+}
+
 impl LivePreviewAddon {
     /// Rendered prose blocks whose source can be edited in place: a motion that
     /// lands inside one must see its source rows, not the widget's.
@@ -732,6 +785,10 @@ fn reveal_editable_blocks_toward(editor: &mut Editor, upward: bool, cx: &mut Con
 }
 
 impl Addon for LivePreviewAddon {
+    fn visible_rows_callback(&self) -> Option<PrepareVisibleRows> {
+        Some(prepare_visible_rows)
+    }
+
     fn blocks_to_reveal_before(
         &self,
         motion: &RowMotion,
@@ -851,6 +908,8 @@ impl Addon for LivePreviewAddon {
 }
 
 struct MarkerSet {
+    /// The rows this describes: every construct overlapping them is included.
+    rows: Vec<Range<Anchor>>,
     inline: Vec<InlineMarker>,
     blocks: Vec<BlockMarker>,
     /// The heading block that names the reference list, when the note has
@@ -869,7 +928,7 @@ struct MarkerSet {
     link_text: Vec<Range<Anchor>>,
     /// All `[label]: url` reference definitions in the document, appended to
     /// each widget's mini-document so reference links and images resolve.
-    definitions: String,
+    definitions: SharedString,
     /// Definition lines are muted: the preview hides them entirely, but
     /// invisible text is confusing in an editor, so they recede instead.
     definition_ranges: Vec<Range<Anchor>>,
@@ -1267,6 +1326,8 @@ enum FrontmatterValue {
 struct AppliedBlock {
     range: Range<Anchor>,
     source: String,
+    /// The link definitions it was rendered with, if it can use any.
+    definitions: Option<SharedString>,
     kind: BlockRenderKind,
     height_estimate: u32,
     indent_columns: u32,
@@ -1295,28 +1356,303 @@ fn is_enabled(addon: &LivePreviewAddon, cx: &App) -> bool {
         .unwrap_or_else(|| MarkdownLivePreviewSettings::get_global(cx).enabled)
 }
 
+/// Documents up to this many rows are decorated whole, so ordinary notes never
+/// see decorations come and go.
+const WHOLE_DOCUMENT_ROWS: u32 = 1000;
+/// Stands in for the height of the screen before the first layout.
+const DEFAULT_SCREEN_ROWS: u32 = 200;
+const FACTS_INTERVAL: std::time::Duration = std::time::Duration::from_millis(200);
+
+/// Rows kept decorated above and below what is on screen.
+fn decoration_margin(editor: &Editor) -> u32 {
+    let screen_rows = editor
+        .visible_line_count()
+        .map_or(DEFAULT_SCREEN_ROWS, |count| count.ceil() as u32);
+    (screen_rows * 2).max(100)
+}
+
+/// Extends each range by `margin` rows and joins those that meet.
+fn padded_rows(visible: &[Range<u32>], margin: u32, row_count: u32) -> Vec<Range<u32>> {
+    let mut padded: Vec<Range<u32>> = Vec::new();
+    for rows in visible {
+        let start = rows.start.saturating_sub(margin);
+        let end = rows.end.saturating_add(margin).min(row_count);
+        match padded.last_mut() {
+            Some(last) if start <= last.end => last.end = last.end.max(end),
+            _ => padded.push(start..end),
+        }
+    }
+    padded
+}
+
+fn rows_to_decorate(visible: &[Range<u32>], margin: u32, row_count: u32) -> Vec<Range<u32>> {
+    if row_count <= WHOLE_DOCUMENT_ROWS {
+        vec![0..row_count]
+    } else {
+        padded_rows(visible, margin, row_count)
+    }
+}
+
+fn contains_rows(ranges: &[Range<u32>], rows: &Range<u32>) -> bool {
+    ranges
+        .iter()
+        .any(|range| range.start <= rows.start && rows.end <= range.end)
+}
+
+fn anchored_rows(rows: &Range<u32>, snapshot: &MultiBufferSnapshot) -> Range<Anchor> {
+    let start = if rows.start == 0 {
+        Anchor::Min
+    } else {
+        snapshot.anchor_before(Point::new(rows.start, 0))
+    };
+    let end = if rows.end > snapshot.max_point().row {
+        Anchor::Max
+    } else {
+        let row = rows.end.saturating_sub(1);
+        snapshot.anchor_after(Point::new(row, snapshot.line_len(MultiBufferRow(row))))
+    };
+    start..end
+}
+
+fn resolved_rows(rows: &Range<Anchor>, snapshot: &MultiBufferSnapshot) -> Range<u32> {
+    rows.start.to_point(snapshot).row..rows.end.to_point(snapshot).row + 1
+}
+
+/// Runs while the editor lays out, once it knows which buffer rows are on
+/// screen, so that rows are decorated before they are first drawn.
+fn prepare_visible_rows(
+    editor: &mut Editor,
+    visible: &[Range<u32>],
+    window: &mut Window,
+    cx: &mut Context<Editor>,
+) -> bool {
+    let snapshot = editor.buffer().read(cx).snapshot(cx);
+    let margin = decoration_margin(editor);
+    let Some(addon) = editor.addon_mut::<LivePreviewAddon>() else {
+        return false;
+    };
+    addon.visible_rows = visible
+        .iter()
+        .map(|rows| {
+            let start = snapshot.anchor_before(Point::new(rows.start, 0));
+            (start, rows.end - rows.start)
+        })
+        .collect();
+    let blocks_waiting = std::mem::take(&mut addon.parsed_blocks_waiting);
+    let Some(markers) = &addon.markers else {
+        return false;
+    };
+    let row_count = snapshot.max_point().row + 1;
+    let decorated = markers.resolved_rows(&snapshot);
+    // Moving on before the screen reaches the edge gives blocks time to parse,
+    // and scrolling back and forth over the edge changes nothing.
+    let covers_screen = padded_rows(visible, margin / 2, row_count)
+        .iter()
+        .all(|rows| contains_rows(&decorated, rows));
+    // The decorated rows grow with text inserted between them.
+    let length =
+        |ranges: &[Range<u32>]| ranges.iter().map(|rows| rows.end - rows.start).sum::<u32>();
+    let is_oversized = length(&decorated)
+        > WHOLE_DOCUMENT_ROWS + 2 * length(&rows_to_decorate(visible, margin, row_count));
+    let is_decorated = covers_screen && !is_oversized;
+    if is_decorated && !blocks_waiting {
+        return false;
+    }
+
+    let previous_blocks = addon
+        .applied_blocks
+        .iter()
+        .map(|block| block.block_id)
+        .collect::<HashSet<_>>();
+    let scroll_position = editor.scroll_position(cx);
+    let top_row = editor
+        .display_snapshot(cx)
+        .display_point_to_point(
+            editor::DisplayPoint::new(editor::display_map::DisplayRow(scroll_position.y as u32), 0),
+            text::Bias::Left,
+        )
+        .row;
+
+    if is_decorated {
+        apply_decorations(editor, cx);
+    } else {
+        refresh_markers_and_decorations(editor, cx);
+    }
+
+    // The editor keeps its scroll position relative to a place in the text. When
+    // a block replaces that place, the position becomes the start of the block,
+    // which can be many screens away from the line that was at the top.
+    let replaced_top = editor
+        .addon::<LivePreviewAddon>()
+        .into_iter()
+        .flat_map(|addon| &addon.applied_blocks)
+        .filter(|block| !block.below && !previous_blocks.contains(&block.block_id))
+        .find_map(|block| {
+            let rows = resolved_rows(&block.range, &snapshot);
+            (rows.start < top_row && top_row < rows.end).then(|| {
+                (
+                    block.block_id,
+                    (top_row - rows.start).min(block.height_estimate),
+                )
+            })
+        });
+    if let Some((block_id, rows_into_block)) = replaced_top
+        && let Some(block_row) = editor.row_for_block(block_id, cx)
+    {
+        let y = f64::from(block_row.0 + rows_into_block) + scroll_position.y.fract();
+        editor.set_scroll_position(gpui::point(scroll_position.x, y), window, cx);
+    }
+    true
+}
+
 fn recompute(editor: &mut Editor, cx: &mut Context<Editor>) {
+    refresh_markers_and_decorations(editor, cx);
+    refresh_facts(editor, cx);
+}
+
+/// Reads the syntax around the screen and decorates it.
+fn refresh_markers_and_decorations(editor: &mut Editor, cx: &mut Context<Editor>) {
     let Some(addon) = editor.addon::<LivePreviewAddon>() else {
         return;
     };
-    let enabled = is_enabled(addon, cx);
-
-    let markers = if enabled && !editor.read_only(cx) {
-        extract_markers(editor, cx).map(|mut markers| {
-            attach_citation_rendering(&mut markers, editor, cx);
+    let enabled = is_enabled(addon, cx) && !editor.read_only(cx);
+    let markers = enabled
+        .then(|| markdown_snapshots(editor, cx))
+        .flatten()
+        .map(|(buffer, snapshot)| {
+            let visible = visible_rows(editor, &snapshot, cx);
+            let row_count = snapshot.max_point().row + 1;
+            let rows = rows_to_decorate(&visible, decoration_margin(editor), row_count);
+            let mut markers = extract_markers_in_rows(&buffer, &snapshot, &rows);
+            if markers.covers_document() {
+                let facts = document_facts(FactSources::new(&markers, &snapshot), editor, cx);
+                if let Some(addon) = editor.addon_mut::<LivePreviewAddon>() {
+                    addon.facts = Some(facts);
+                }
+            }
+            if let Some(facts) = editor
+                .addon::<LivePreviewAddon>()
+                .and_then(|addon| addon.facts.as_ref())
+            {
+                markers.definitions = facts.definitions.clone();
+                attach_citation_rendering(&mut markers, &facts.citations, &snapshot);
+            }
             Arc::new(markers)
-        })
-    } else {
-        None
-    };
+        });
 
     let Some(addon) = editor.addon_mut::<LivePreviewAddon>() else {
         return;
     };
     addon.markers = markers.clone();
+    if markers.is_none() {
+        addon.facts = None;
+    }
     apply_emphasis_highlights(editor, markers.as_deref(), cx);
     apply_heading_line_styles(editor, markers.as_deref(), cx);
     apply_decorations(editor, cx);
+}
+
+/// The buffer rows on screen, or a guess before the first layout.
+fn visible_rows(
+    editor: &Editor,
+    snapshot: &MultiBufferSnapshot,
+    cx: &mut Context<Editor>,
+) -> Vec<Range<u32>> {
+    let row_count = snapshot.max_point().row + 1;
+    if let Some(addon) = editor.addon::<LivePreviewAddon>()
+        && !addon.visible_rows.is_empty()
+    {
+        return addon
+            .visible_rows
+            .iter()
+            .map(|(start, length)| {
+                let start = start.to_point(snapshot).row;
+                start..start.saturating_add(*length).min(row_count)
+            })
+            .collect();
+    }
+    let display_snapshot = editor.display_snapshot(cx);
+    let top = editor
+        .scroll_top_display_point(&display_snapshot, cx)
+        .to_point(&display_snapshot)
+        .row;
+    vec![top..top.saturating_add(DEFAULT_SCREEN_ROWS).min(row_count)]
+}
+
+/// Rereads the whole document in the background, if what is on screen was read
+/// without the rest of it. Changes made meanwhile are picked up by another
+/// round instead of restarting this one, which steady typing would never let
+/// finish.
+fn refresh_facts(editor: &mut Editor, cx: &mut Context<Editor>) {
+    let Some(addon) = editor.addon_mut::<LivePreviewAddon>() else {
+        return;
+    };
+    if addon
+        .markers
+        .as_ref()
+        .is_none_or(|markers| markers.covers_document())
+    {
+        addon.facts_task = None;
+        return;
+    }
+    addon.facts_refresh_requested = true;
+    if addon.facts_task.is_some() {
+        return;
+    }
+    let mut wait = addon.facts.is_some();
+    addon.facts_task = Some(cx.spawn(async move |editor, cx| {
+        loop {
+            if wait {
+                cx.background_executor().timer(FACTS_INTERVAL).await;
+            }
+            wait = true;
+            let Ok(Some((buffer, snapshot))) = editor.update(cx, |editor, cx| {
+                editor
+                    .addon_mut::<LivePreviewAddon>()?
+                    .facts_refresh_requested = false;
+                markdown_snapshots(editor, cx)
+            }) else {
+                break;
+            };
+            let sources = cx
+                .background_spawn(async move {
+                    let rows = 0..snapshot.max_point().row + 1;
+                    FactSources::new(
+                        &extract_markers_in_rows(&buffer, &snapshot, &[rows]),
+                        &snapshot,
+                    )
+                })
+                .await;
+            let finished = editor.update(cx, |editor, cx| {
+                let mut facts = document_facts(sources, editor, cx);
+                if let Some(addon) = editor.addon_mut::<LivePreviewAddon>() {
+                    // Blocks are compared with the definitions they were rendered
+                    // with on every cursor movement. That's quick for the same
+                    // string but not for an equal one.
+                    if let Some(previous) = &addon.facts
+                        && previous.definitions == facts.definitions
+                    {
+                        facts.definitions = previous.definitions.clone();
+                    }
+                    addon.facts = Some(facts);
+                }
+                refresh_markers_and_decorations(editor, cx);
+                editor
+                    .addon::<LivePreviewAddon>()
+                    .is_none_or(|addon| !addon.facts_refresh_requested)
+            });
+            if !matches!(finished, Ok(false)) {
+                break;
+            }
+        }
+        editor
+            .update(cx, |editor, _| {
+                if let Some(addon) = editor.addon_mut::<LivePreviewAddon>() {
+                    addon.facts_task = None;
+                }
+            })
+            .ok();
+    }));
 }
 
 /// Namespaces within `HighlightKey::MarkdownLivePreview`, one per decoration
@@ -1646,12 +1982,34 @@ fn apply_math_line_styles(editor: &mut Editor, cx: &mut Context<Editor>) {
     }
 }
 
+/// Whether the block could hold a reference link. Code can't, and long documents
+/// tend to be mostly code.
+fn can_use_definitions(source: &str) -> bool {
+    let start = source.trim_start();
+    source.contains('[') && !start.starts_with("```") && !start.starts_with("~~~")
+}
+
+fn with_definitions(source: &str, definitions: Option<&SharedString>) -> SharedString {
+    match definitions {
+        Some(definitions) => format!("{source}\n\n{definitions}").into(),
+        None => SharedString::from(source.to_string()),
+    }
+}
+
+fn offset_pair(range: &Range<Anchor>, snapshot: &MultiBufferSnapshot) -> (usize, usize) {
+    (
+        range.start.to_offset(snapshot).0,
+        range.end.to_offset(snapshot).0,
+    )
+}
+
 /// A block widget `apply_decorations` wants on screen this pass, paired with
 /// everything the reuse check compares against the block already applied
 /// there.
 struct DesiredBlock<'a> {
     marker: &'a BlockMarker,
     source: String,
+    definitions: Option<SharedString>,
     below: bool,
     collapsed: bool,
     /// What the cache held for an embed this pass. Not on `AppliedBlock`,
@@ -1679,15 +2037,15 @@ fn apply_decorations(editor: &mut Editor, cx: &mut Context<Editor>) {
         .blocks
         .iter()
         .filter_map(|marker| {
-            matches!(marker.kind, BlockRenderKind::Markdown).then(|| {
-                (
-                    marker.range.start.to_offset(&snapshot).0,
-                    marker.range.end.to_offset(&snapshot).0,
-                )
-            })
+            matches!(marker.kind, BlockRenderKind::Markdown)
+                .then(|| offset_pair(&marker.range, &snapshot))
         })
         .collect::<HashSet<_>>();
-    markdown_blocks.retain(|range, _| markdown_ranges.contains(range));
+    markdown_blocks = markdown_blocks
+        .into_values()
+        .map(|block| (offset_pair(&block.range, &snapshot), block))
+        .filter(|(range, _)| markdown_ranges.contains(range))
+        .collect();
 
     // Session restore can resurrect concealments saved as folds by older
     // builds as plain `⋯` folds this addon does not own; heal them whenever
@@ -1842,16 +2200,14 @@ fn apply_decorations(editor: &mut Editor, cx: &mut Context<Editor>) {
         }
         // Reference links/images inside a widget resolve against the whole
         // document's definitions, which live outside the widget's slice.
-        if matches!(
+        let definitions = (matches!(
             marker.kind,
             BlockRenderKind::Markdown
                 | BlockRenderKind::Image { .. }
                 | BlockRenderKind::Callout { .. }
         ) && !markers.definitions.is_empty()
-        {
-            source.push_str("\n\n");
-            source.push_str(&markers.definitions);
-        }
+            && can_use_definitions(&source))
+        .then(|| markers.definitions.clone());
         // The reuse check below compares sources, so the rendered entries
         // ride along: a newly cited work or a style change re-renders.
         if let BlockRenderKind::References { items, note } = &marker.kind {
@@ -1897,6 +2253,7 @@ fn apply_decorations(editor: &mut Editor, cx: &mut Context<Editor>) {
             DesiredBlock {
                 marker,
                 source,
+                definitions,
                 below,
                 collapsed,
                 embed,
@@ -1905,15 +2262,7 @@ fn apply_decorations(editor: &mut Editor, cx: &mut Context<Editor>) {
     }
     let mut block_autoscroll = None;
 
-    let mounted_block_ids = applied_blocks
-        .iter()
-        .filter_map(|block| {
-            editor
-                .row_for_block(block.block_id, cx)
-                .is_some()
-                .then_some(block.block_id)
-        })
-        .collect::<HashSet<_>>();
+    let mounted_block_ids = mounted_blocks(editor, &applied_blocks, cx);
     let mut new_applied_blocks = Vec::new();
     let mut block_ids_to_remove = HashSet::default();
     for applied in applied_blocks {
@@ -1923,6 +2272,7 @@ fn apply_decorations(editor: &mut Editor, cx: &mut Context<Editor>) {
         let keep = mounted_block_ids.contains(&applied.block_id)
             && desired_blocks.get(&key).is_some_and(|desired| {
                 desired.source == applied.source
+                    && desired.definitions == applied.definitions
                     && desired.below == applied.below
                     && desired.collapsed == applied.collapsed
                     && desired.marker.kind == applied.kind
@@ -1950,6 +2300,7 @@ fn apply_decorations(editor: &mut Editor, cx: &mut Context<Editor>) {
     for DesiredBlock {
         marker,
         source,
+        definitions,
         below,
         collapsed,
         embed,
@@ -1967,11 +2318,11 @@ fn apply_decorations(editor: &mut Editor, cx: &mut Context<Editor>) {
                 );
                 if !markdown_blocks
                     .get(&key)
-                    .is_some_and(|(cached_source, _, _)| cached_source == &source)
+                    .is_some_and(|block| block.source == source && block.definitions == definitions)
                 {
                     let markdown = cx.new(|cx| {
                         Markdown::new_with_options(
-                            SharedString::from(source.clone()),
+                            with_definitions(&source, definitions.as_ref()),
                             language_registry.clone(),
                             None,
                             markdown::MarkdownOptions {
@@ -1982,12 +2333,31 @@ fn apply_decorations(editor: &mut Editor, cx: &mut Context<Editor>) {
                             cx,
                         )
                     });
-                    let subscription = cx.observe(&markdown, |editor, _, cx| {
-                        apply_decorations(editor, cx);
+                    // Parsing finishes for one block at a time. The next layout
+                    // picks up all that finished since the last one together.
+                    let mut waiting = true;
+                    let subscription = cx.observe(&markdown, move |editor, markdown, cx| {
+                        if waiting && !markdown.read(cx).is_parsing() {
+                            waiting = false;
+                            if let Some(addon) = editor.addon_mut::<LivePreviewAddon>() {
+                                addon.parsed_blocks_waiting = true;
+                            }
+                        }
+                        cx.notify();
                     });
-                    markdown_blocks.insert(key, (source.clone(), markdown, subscription));
+                    markdown_blocks.insert(
+                        key,
+                        CachedMarkdownRenderer {
+                            range: marker.range.clone(),
+                            source: source.clone(),
+                            definitions: definitions.clone(),
+                            markdown,
+                            _subscription: subscription,
+                        },
+                    );
                 }
-                let Some((_, markdown, _)) = markdown_blocks.get(&key) else {
+                let Some(CachedMarkdownRenderer { markdown, .. }) = markdown_blocks.get(&key)
+                else {
                     continue;
                 };
                 // A fresh Markdown entity is empty until its background parse
@@ -2080,7 +2450,7 @@ fn apply_decorations(editor: &mut Editor, cx: &mut Context<Editor>) {
             } => {
                 let markdown = cx.new(|cx| {
                     Markdown::new_with_options(
-                        SharedString::from(source.clone()),
+                        with_definitions(&source, definitions.as_ref()),
                         language_registry.clone(),
                         None,
                         markdown::MarkdownOptions {
@@ -2160,7 +2530,7 @@ fn apply_decorations(editor: &mut Editor, cx: &mut Context<Editor>) {
                 // Like a table cell, the body renders through the markdown
                 // crate, which has no wikilink syntax — so `[[Note]]` would
                 // otherwise reach the screen with its brackets on.
-                let body_source = callout_body(&source);
+                let body_source = callout_body(&with_definitions(&source, definitions.as_ref()));
                 let body_source = wikilink_display_text(&body_source).into_owned();
                 let body = (!collapsed && !body_source.trim().is_empty()).then(|| {
                     cx.new(|cx| {
@@ -2222,6 +2592,7 @@ fn apply_decorations(editor: &mut Editor, cx: &mut Context<Editor>) {
         pending_applied.push((
             marker.range.clone(),
             source,
+            definitions,
             below,
             collapsed,
             marker.kind.clone(),
@@ -2240,12 +2611,15 @@ fn apply_decorations(editor: &mut Editor, cx: &mut Context<Editor>) {
     }
     if !blocks_to_insert.is_empty() {
         let block_ids = editor.insert_blocks(blocks_to_insert, block_autoscroll.take(), cx);
-        for ((range, source, below, collapsed, kind, height_estimate, indent_columns), block_id) in
-            pending_applied.into_iter().zip(block_ids)
+        for (
+            (range, source, definitions, below, collapsed, kind, height_estimate, indent_columns),
+            block_id,
+        ) in pending_applied.into_iter().zip(block_ids)
         {
             new_applied_blocks.push(AppliedBlock {
                 range,
                 source,
+                definitions,
                 kind,
                 height_estimate,
                 indent_columns,
@@ -2285,8 +2659,13 @@ fn remove_stale_restored_folds(editor: &mut Editor, cx: &mut Context<Editor>) {
         .collect();
 
     let display_snapshot = editor.display_snapshot(cx);
-    let stale: Vec<Range<MultiBufferOffset>> = display_snapshot
-        .folds_in_range(MultiBufferOffset(0)..snapshot.len())
+    let stale: Vec<Range<MultiBufferOffset>> = markers
+        .rows
+        .iter()
+        .flat_map(|rows| {
+            display_snapshot
+                .folds_in_range(rows.start.to_offset(&snapshot)..rows.end.to_offset(&snapshot))
+        })
         .filter(|fold| fold.placeholder.type_tag.is_none())
         .filter_map(|fold| {
             let start = fold.range.start.to_offset(&snapshot);
@@ -3181,7 +3560,8 @@ fn buffer_base_directory(editor: &Editor, cx: &App) -> Option<PathBuf> {
 }
 
 /// Click-to-reveal for a block widget: puts the cursor at the block's first
-/// offset, which makes `recompute` drop the widget and show the raw markdown.
+/// offset, which makes `apply_decorations` drop the widget and show the raw
+/// markdown.
 ///
 /// Clicks that a child button already claimed are skipped. `ButtonLike` calls
 /// `window.prevent_default()` on left mouse down for exactly this reason, and
@@ -3713,7 +4093,7 @@ fn delete_adjacent_to_block(weak_editor: &WeakEntity<Editor>, forward: bool, cx:
     };
     editor.update(cx, |editor, cx| {
         let snapshot = editor.buffer().read(cx).snapshot(cx);
-        let decorated_ranges: Vec<Range<usize>> = editor
+        let mut decorated_ranges: Vec<Range<usize>> = editor
             .addon::<LivePreviewAddon>()
             .map(|addon| {
                 let mut ranges = addon
@@ -3735,6 +4115,16 @@ fn delete_adjacent_to_block(weak_editor: &WeakEntity<Editor>, forward: bool, cx:
                 ranges
             })
             .unwrap_or_default();
+        let selection_rows = selection_row_ranges(editor, &snapshot);
+        for markers in markers_at_undecorated_carets(editor, cx) {
+            decorated_ranges.extend(markers.blocks.iter().filter_map(|marker| {
+                let rows = resolved_rows(&marker.range, &snapshot);
+                let revealed = !matches!(marker.kind, BlockRenderKind::Heading { .. })
+                    && rows_intersect(&selection_rows, rows.start, rows.end - 1);
+                let (start, end) = offset_pair(&marker.range, &snapshot);
+                (!revealed).then_some(start..end)
+            }));
+        }
         if decorated_ranges.is_empty() {
             return false;
         }
@@ -3782,6 +4172,28 @@ fn delete_adjacent_to_block(weak_editor: &WeakEntity<Editor>, forward: bool, cx:
     })
 }
 
+/// Syntax around each caret that was left behind when the view scrolled away,
+/// so that typing there acts the same as when the caret is on screen.
+fn markers_at_undecorated_carets(editor: &Editor, cx: &App) -> Vec<MarkerSet> {
+    let Some(markers) = editor
+        .addon::<LivePreviewAddon>()
+        .and_then(|addon| addon.markers.as_ref())
+    else {
+        return Vec::new();
+    };
+    let Some((buffer, snapshot)) = markdown_snapshots(editor, cx) else {
+        return Vec::new();
+    };
+    let decorated = markers.resolved_rows(&snapshot);
+    let row_count = snapshot.max_point().row + 1;
+    selection_row_ranges(editor, &snapshot)
+        .into_iter()
+        .map(|rows| rows.end.saturating_sub(1)..rows.end.saturating_add(2).min(row_count))
+        .filter(|rows| !contains_rows(&decorated, rows))
+        .map(|rows| extract_markers_in_rows(&buffer, &snapshot, &[rows]))
+        .collect()
+}
+
 /// Deletes a whole bracketed citation group when a single caret backspaces
 /// at its end or forward-deletes at its start. A citation arrives as one
 /// token through completion, so it should leave the same way; editing a key
@@ -3793,7 +4205,7 @@ fn delete_adjacent_citation(weak_editor: &WeakEntity<Editor>, forward: bool, cx:
     };
     editor.update(cx, |editor, cx| {
         let snapshot = editor.buffer().read(cx).snapshot(cx);
-        let groups: Vec<Range<usize>> = editor
+        let mut groups: Vec<Range<usize>> = editor
             .addon::<LivePreviewAddon>()
             .and_then(|addon| addon.markers.as_ref())
             .map(|markers| {
@@ -3806,6 +4218,12 @@ fn delete_adjacent_citation(weak_editor: &WeakEntity<Editor>, forward: bool, cx:
                     .collect()
             })
             .unwrap_or_default();
+        for markers in markers_at_undecorated_carets(editor, cx) {
+            groups.extend(markers.citation_groups.iter().map(|range| {
+                let (start, end) = offset_pair(range, &snapshot);
+                start..end
+            }));
+        }
         if groups.is_empty() {
             return false;
         }
@@ -4093,6 +4511,56 @@ fn is_delimiter_row(line: &str) -> bool {
         })
 }
 
+/// The applied blocks that are on screen or could be scrolled to. Another block
+/// or a fold can hide one.
+///
+/// Reads them all in one pass. Looking up the row of a single block can walk to the
+/// end of the document.
+fn mounted_blocks(
+    editor: &Editor,
+    applied_blocks: &[AppliedBlock],
+    cx: &mut Context<Editor>,
+) -> HashSet<CustomBlockId> {
+    let snapshot = editor.display_snapshot(cx);
+    let buffer = snapshot.buffer_snapshot();
+    let first_row = applied_blocks
+        .iter()
+        .map(|block| block.range.start.to_point(buffer).row)
+        .min();
+    let last_row = applied_blocks
+        .iter()
+        .map(|block| block.range.end.to_point(buffer).row)
+        .max();
+    let (Some(first_row), Some(last_row)) = (first_row, last_row) else {
+        return HashSet::default();
+    };
+    let start = Point::new(first_row, 0).to_display_point(&snapshot).row();
+    let end = if last_row < buffer.max_point().row {
+        Point::new(last_row + 1, 0)
+            .to_display_point(&snapshot)
+            .row()
+    } else {
+        snapshot.max_point().row()
+    };
+    snapshot
+        .blocks_in_range(start..DisplayRow(end.0 + 1))
+        .filter_map(|(_, block)| match block.id() {
+            BlockId::Custom(id) => Some(id),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Whether a line could be part of a pipe table. A heading ends a table even if
+/// it contains a pipe.
+fn can_be_table_line(text: &str) -> bool {
+    let text = text.trim_start();
+    let after_hashes = text.trim_start_matches('#');
+    let is_heading = (1..=6).contains(&(text.len() - after_hashes.len()))
+        && (after_hashes.is_empty() || after_hashes.starts_with(char::is_whitespace));
+    text.contains('|') && !is_heading
+}
+
 /// Parses the pipe table containing `near` straight from buffer text. Widget
 /// click handlers must use this instead of the syntax tree: reparses are
 /// asynchronous, so right after an edit the tree describes text that no
@@ -4111,7 +4579,7 @@ fn parse_table_at(
     };
     let is_table_line = |row: u32| -> bool {
         let (text, ..) = line_at(row);
-        !text.trim().is_empty() && text.contains('|')
+        can_be_table_line(&text)
     };
 
     if !is_table_line(click_row) {
@@ -7728,7 +8196,8 @@ fn block_markdown_style(window: &Window, cx: &App) -> MarkdownStyle {
 
 // --- Marker extraction ---
 
-fn extract_markers(editor: &Editor, cx: &App) -> Option<MarkerSet> {
+/// The editor's Markdown buffer, in the two coordinate spaces extraction needs.
+fn markdown_snapshots(editor: &Editor, cx: &App) -> Option<(BufferSnapshot, MultiBufferSnapshot)> {
     let multibuffer = editor.buffer().read(cx);
     let buffer = multibuffer.as_singleton()?;
     // Extraction reads tree-sitter's byte offsets, which are buffer-relative,
@@ -7744,17 +8213,74 @@ fn extract_markers(editor: &Editor, cx: &App) -> Option<MarkerSet> {
         return None;
     }
     let buffer = buffer.read(cx);
-    let language = buffer.language()?;
-    if language.name() != LanguageName::new(MARKDOWN) {
+    if buffer.language()?.name() != LanguageName::new(MARKDOWN) {
         return None;
     }
-    let buffer_snapshot = buffer.snapshot();
-    let multibuffer_snapshot = editor.buffer().read(cx).snapshot(cx);
-    let text = buffer_snapshot.text();
+    Some((buffer.snapshot(), multibuffer.snapshot(cx)))
+}
+
+/// Finds every construct that overlaps `rows`, exactly as it would be found if
+/// `rows` were the whole document. Constructs next to the rows may be included.
+fn extract_markers_in_rows(
+    buffer: &BufferSnapshot,
+    multibuffer_snapshot: &MultiBufferSnapshot,
+    rows: &[Range<u32>],
+) -> MarkerSet {
+    let max_row = buffer.max_point().row;
+    let line_at = |row| -> String {
+        buffer
+            .text_for_range(Point::new(row, 0)..Point::new(row, buffer.line_len(row)))
+            .collect()
+    };
+    // Follows `next` for as long as the lines could belong to one table. Returns
+    // the last such line and the last delimiter row among them.
+    let scan_table_lines = |row: u32, next: &dyn Fn(u32) -> Option<u32>| {
+        let mut last_line = None;
+        let mut last_delimiter = None;
+        let mut row = Some(row);
+        while let Some(current) = row {
+            let line = line_at(current);
+            if !can_be_table_line(&line) {
+                break;
+            }
+            last_line = Some(current);
+            if is_delimiter_row(&line) {
+                last_delimiter = Some(current);
+            }
+            row = next(current);
+        }
+        (last_line, last_delimiter)
+    };
+    let row_above = |row: u32| row.checked_sub(1);
+    let row_below = |row: u32| (row < max_row).then_some(row + 1);
+    let mut ranges: Vec<Range<usize>> = Vec::new();
+    for rows in rows {
+        let mut first_row = rows.start.min(max_row);
+        let mut last_row = rows.end.saturating_sub(1).clamp(first_row, max_row);
+        // `parse_table_at` finds a table's extent from adjoining lines with pipes,
+        // so a table can reach these rows from a syntax node outside them. Without
+        // a delimiter row those lines aren't a table, and there can be many.
+        if let (_, Some(delimiter_row)) = scan_table_lines(first_row, &row_above) {
+            first_row = delimiter_row.saturating_sub(1);
+        }
+        if let (Some(last_line), delimiter_below) = scan_table_lines(last_row, &row_below)
+            && (delimiter_below.is_some() || scan_table_lines(last_row, &row_above).1.is_some())
+        {
+            last_row = last_line;
+        }
+        let start = text::ToOffset::to_offset(&Point::new(first_row, 0), buffer);
+        let end =
+            text::ToOffset::to_offset(&Point::new(last_row, buffer.line_len(last_row)), buffer);
+        match ranges.last_mut() {
+            Some(last) if start <= last.end => last.end = last.end.max(end),
+            _ => ranges.push(start..end),
+        }
+    }
 
     let mut extraction = Extraction {
-        text: &text,
-        snapshot: &multibuffer_snapshot,
+        buffer,
+        snapshot: multibuffer_snapshot,
+        ranges: ranges.clone(),
         prose_regions: Vec::new(),
         code_spans: Vec::new(),
         last_table_end_row: None,
@@ -7776,8 +8302,16 @@ fn extract_markers(editor: &Editor, cx: &App) -> Option<MarkerSet> {
         code: Vec::new(),
     };
 
-    for layer in buffer_snapshot.syntax_layers() {
+    // A layer that overlaps several of the ranges is returned for each.
+    let mut visited = HashSet::default();
+    for layer in ranges
+        .into_iter()
+        .flat_map(|range| buffer.syntax_layers_for_range(range, true))
+    {
         let root = layer.node();
+        if !visited.insert(root.id()) {
+            continue;
+        }
         match layer.language.name().as_ref() {
             MARKDOWN => extraction.walk_block_layer(root),
             MARKDOWN_INLINE => extraction.walk_inline_layer(root),
@@ -7785,6 +8319,9 @@ fn extract_markers(editor: &Editor, cx: &App) -> Option<MarkerSet> {
         }
     }
 
+    extraction
+        .code_spans
+        .sort_unstable_by_key(|span| span.start);
     extraction.scan_wikilinks();
     extraction.scan_citations();
     extraction.scan_footnotes();
@@ -7815,18 +8352,18 @@ fn extract_markers(editor: &Editor, cx: &App) -> Option<MarkerSet> {
     // row); keep the outermost region and drop any block nested in or
     // overlapping a previous one.
     blocks.sort_by(|a, b| {
-        let a_start = a.range.start.to_offset(&multibuffer_snapshot);
-        let b_start = b.range.start.to_offset(&multibuffer_snapshot);
+        let a_start = a.range.start.to_offset(multibuffer_snapshot);
+        let b_start = b.range.start.to_offset(multibuffer_snapshot);
         a_start.cmp(&b_start).then_with(|| {
-            let a_end = a.range.end.to_offset(&multibuffer_snapshot);
-            let b_end = b.range.end.to_offset(&multibuffer_snapshot);
+            let a_end = a.range.end.to_offset(multibuffer_snapshot);
+            let b_end = b.range.end.to_offset(multibuffer_snapshot);
             b_end.cmp(&a_end)
         })
     });
     let mut last_end = 0;
     blocks.retain(|block| {
-        let start = block.range.start.to_offset(&multibuffer_snapshot).0;
-        let end = block.range.end.to_offset(&multibuffer_snapshot).0;
+        let start = block.range.start.to_offset(multibuffer_snapshot).0;
+        let end = block.range.end.to_offset(multibuffer_snapshot).0;
         if start < last_end {
             false
         } else {
@@ -7835,7 +8372,11 @@ fn extract_markers(editor: &Editor, cx: &App) -> Option<MarkerSet> {
         }
     });
 
-    Some(MarkerSet {
+    MarkerSet {
+        rows: rows
+            .iter()
+            .map(|rows| anchored_rows(rows, multibuffer_snapshot))
+            .collect(),
         inline,
         blocks,
         references_heading,
@@ -7843,7 +8384,7 @@ fn extract_markers(editor: &Editor, cx: &App) -> Option<MarkerSet> {
         italic,
         bold,
         link_text,
-        definitions: definitions.join("\n"),
+        definitions: definitions.join("\n").into(),
         definition_ranges,
         ordered_markers,
         citations,
@@ -7852,12 +8393,27 @@ fn extract_markers(editor: &Editor, cx: &App) -> Option<MarkerSet> {
         highlights,
         tags,
         code,
-    })
+    }
+}
+
+impl MarkerSet {
+    fn covers_document(&self) -> bool {
+        self.rows == [Anchor::Min..Anchor::Max]
+    }
+
+    fn resolved_rows(&self, snapshot: &MultiBufferSnapshot) -> Vec<Range<u32>> {
+        self.rows
+            .iter()
+            .map(|rows| resolved_rows(rows, snapshot))
+            .collect()
+    }
 }
 
 struct Extraction<'a> {
-    text: &'a str,
+    buffer: &'a BufferSnapshot,
     snapshot: &'a MultiBufferSnapshot,
+    /// Bytes to look for block syntax in.
+    ranges: Vec<Range<usize>>,
     /// Prose regions (the block grammar's `inline` nodes) and code spans,
     /// used to scan for wikilinks only where they can occur.
     prose_regions: Vec<Range<usize>>,
@@ -7886,6 +8442,33 @@ struct Extraction<'a> {
 }
 
 impl Extraction<'_> {
+    fn text(&self, range: Range<usize>) -> Option<String> {
+        let is_boundary =
+            |offset| offset <= self.buffer.len() && self.buffer.as_rope().is_char_boundary(offset);
+        (range.start <= range.end && is_boundary(range.start) && is_boundary(range.end))
+            .then(|| self.buffer.text_for_range(range).collect())
+    }
+
+    /// Needs `code_spans` in order, which holds once every layer is walked.
+    fn overlaps_code_span(&self, range: Range<usize>) -> bool {
+        let next = self
+            .code_spans
+            .partition_point(|span| span.end <= range.start);
+        self.code_spans
+            .get(next)
+            .is_some_and(|span| span.start < range.end)
+    }
+
+    fn first_line(&self, node: tree_sitter::Node) -> String {
+        let start = node.start_position();
+        let row = start.row as u32;
+        self.buffer
+            .text_for_range(
+                Point::new(row, start.column as u32)..Point::new(row, self.buffer.line_len(row)),
+            )
+            .collect()
+    }
+
     fn anchor_range(&self, range: Range<usize>) -> Range<Anchor> {
         // Bias the anchors inward so text inserted at the boundaries falls
         // outside the hidden range rather than growing it.
@@ -7936,7 +8519,7 @@ impl Extraction<'_> {
             return;
         }
 
-        let Some(source) = self.text.get(open.end_byte()..close.start_byte()) else {
+        let Some(source) = self.text(open.end_byte()..close.start_byte()) else {
             return;
         };
         if source.trim().is_empty() {
@@ -7947,7 +8530,11 @@ impl Extraction<'_> {
         if !display
             && (source.starts_with(|c: char| c.is_whitespace())
                 || source.ends_with(|c: char| c.is_whitespace())
-                || closes_before_digit(self.text, close.end_byte()))
+                || self
+                    .buffer
+                    .chars_at(close.end_byte())
+                    .next()
+                    .is_some_and(|character| character.is_ascii_digit()))
         {
             return;
         }
@@ -7959,9 +8546,7 @@ impl Extraction<'_> {
                 start_row,
                 end_row,
                 height_estimate,
-                BlockRenderKind::Math {
-                    source: source.to_string(),
-                },
+                BlockRenderKind::Math { source },
             );
             return;
         }
@@ -7969,7 +8554,7 @@ impl Extraction<'_> {
         self.inline.push(InlineMarker {
             range: self.anchor_range(node.byte_range()),
             kind: InlineKind::Math {
-                source: SharedString::from(source.to_string()),
+                source: SharedString::from(source),
                 // Mid-line `$$...$$` also uses inline (text) style: display
                 // style stacks limits and full-size fractions, which cannot
                 // fit within a fixed-height editor line.
@@ -7980,14 +8565,13 @@ impl Extraction<'_> {
 
     /// Whether only whitespace shares the node's first and last lines with it.
     fn node_is_alone_on_its_lines(&self, node: tree_sitter::Node) -> bool {
-        let line_start = self.text[..node.start_byte()]
-            .rfind('\n')
-            .map_or(0, |index| index + 1);
-        let line_end = self.text[node.end_byte()..]
-            .find('\n')
-            .map_or(self.text.len(), |index| node.end_byte() + index);
-        let before = self.text.get(line_start..node.start_byte());
-        let after = self.text.get(node.end_byte()..line_end);
+        let start = node.start_position();
+        let end = node.end_position();
+        let line_start = node.start_byte() - start.column;
+        let line_end = node.end_byte()
+            + (self.buffer.line_len(end.row as u32) as usize).saturating_sub(end.column);
+        let before = self.text(line_start..node.start_byte());
+        let after = self.text(node.end_byte()..line_end);
         match (before, after) {
             (Some(before), Some(after)) => {
                 before.chars().all(char::is_whitespace) && after.chars().all(char::is_whitespace)
@@ -8011,12 +8595,7 @@ impl Extraction<'_> {
     /// list. The last such heading wins, matching where a reference list
     /// sits in a manuscript.
     fn note_references_heading(&mut self, node: tree_sitter::Node) {
-        let title = self
-            .text
-            .get(node.byte_range())
-            .and_then(|text| text.lines().next())
-            .map(plain_heading_text)
-            .unwrap_or_default();
+        let title = plain_heading_text(&self.first_line(node));
         if is_references_heading(&title)
             && let Some(block) = self.blocks.last()
         {
@@ -8033,11 +8612,9 @@ impl Extraction<'_> {
     ) {
         let start = Point::new(start_row, 0);
         let end = Point::new(end_row, self.snapshot.line_len(MultiBufferRow(end_row)));
-        let line_start = self.snapshot.point_to_offset(start);
-        let line_end = self.snapshot.point_to_offset(end);
-        let first_line: String = self.snapshot.text_for_range(line_start..line_end).collect();
-        let indent_columns = first_line
-            .chars()
+        let indent_columns = self
+            .buffer
+            .chars_at(text::ToOffset::to_offset(&start, self.buffer))
             .take_while(|character| character.is_whitespace())
             .map(|character| if character == '\t' { 4 } else { 1 })
             .sum();
@@ -8135,11 +8712,7 @@ impl Extraction<'_> {
                 }
                 "block_quote" => {
                     let (start_row, end_row) = self.node_rows(node);
-                    let header = self
-                        .text
-                        .get(node.byte_range())
-                        .and_then(|text| text.lines().next())
-                        .and_then(parse_callout_header);
+                    let header = parse_callout_header(&self.first_line(node));
                     let (kind, height) = match header {
                         Some((kind, title, collapse)) => (
                             BlockRenderKind::Callout {
@@ -8160,28 +8733,25 @@ impl Extraction<'_> {
                         None => (BlockRenderKind::Markdown, end_row - start_row + 1),
                     };
                     self.push_block_rows(start_row, end_row, height, kind);
-                    push_children(node, &mut stack);
+                    push_children(node, &self.ranges, &mut stack);
                 }
                 "link_reference_definition" => {
-                    if let Some(text) = self.text.get(node.byte_range()) {
-                        self.definitions.push(text.trim_end().to_string());
-                    }
-                    let trimmed_len = self
-                        .text
-                        .get(node.byte_range())
-                        .map_or(0, |text| text.trim_end().len());
-                    if trimmed_len > 0 {
-                        let start = node.start_byte();
-                        let range = self.anchor_range(start..start + trimmed_len);
-                        self.definition_ranges.push(range);
+                    if let Some(text) = self.text(node.byte_range()) {
+                        let text = text.trim_end();
+                        if !text.is_empty() {
+                            let start = node.start_byte();
+                            let range = self.anchor_range(start..start + text.len());
+                            self.definition_ranges.push(range);
+                        }
+                        self.definitions.push(text.to_string());
                     }
                 }
                 "list_item" => {
                     self.list_item_markers(node);
-                    push_children(node, &mut stack);
+                    push_children(node, &self.ranges, &mut stack);
                 }
                 "inline" => self.prose_regions.push(node.byte_range()),
-                _ => push_children(node, &mut stack),
+                _ => push_children(node, &self.ranges, &mut stack),
             }
         }
     }
@@ -8198,7 +8768,7 @@ impl Extraction<'_> {
                     list_marker = Some(child);
                 }
                 "list_marker_dot" | "list_marker_parenthesis" => {
-                    let Some(marker_text) = self.text.get(child.byte_range()) else {
+                    let Some(marker_text) = self.text(child.byte_range()) else {
                         continue;
                     };
                     let trimmed_len = marker_text.trim_end().len();
@@ -8229,7 +8799,7 @@ impl Extraction<'_> {
                 },
             });
         } else {
-            let Some(marker_text) = self.text.get(list_marker.byte_range()) else {
+            let Some(marker_text) = self.text(list_marker.byte_range()) else {
                 return;
             };
             let trimmed_len = marker_text.trim_end().len();
@@ -8245,6 +8815,7 @@ impl Extraction<'_> {
     }
 
     fn walk_inline_layer(&mut self, root: tree_sitter::Node) {
+        let everything = [0..usize::MAX];
         let mut stack = vec![root];
         while let Some(node) = stack.pop() {
             match node.kind() {
@@ -8263,7 +8834,7 @@ impl Extraction<'_> {
                             self.hide(child.byte_range(), node.byte_range());
                         }
                     }
-                    push_children(node, &mut stack);
+                    push_children(node, &everything, &mut stack);
                 }
                 "latex_block" => {
                     self.latex(node);
@@ -8338,9 +8909,8 @@ impl Extraction<'_> {
                         .flatten();
                     let plain_label = match (open_bracket, close_bracket) {
                         (Some(open), Some(close)) => self
-                            .text
-                            .get(open.end_byte()..close.start_byte())
-                            .map(str::trim)
+                            .text(open.end_byte()..close.start_byte())
+                            .map(|label| label.trim().to_string())
                             .filter(|label| {
                                 !label.is_empty()
                                     && !label
@@ -8355,10 +8925,10 @@ impl Extraction<'_> {
                                 destination: LinkDestination::Markdown(SharedString::from(
                                     destination,
                                 )),
-                                label: SharedString::from(label.to_string()),
+                                label: SharedString::from(label),
                             },
                         });
-                        push_children(node, &mut stack);
+                        push_children(node, &everything, &mut stack);
                         continue;
                     }
                     if let Some(open) = open_bracket {
@@ -8385,7 +8955,7 @@ impl Extraction<'_> {
                             indent_columns: 0,
                         });
                     }
-                    push_children(node, &mut stack);
+                    push_children(node, &everything, &mut stack);
                 }
                 "uri_autolink" | "email_autolink" => {
                     let range = node.byte_range();
@@ -8393,7 +8963,7 @@ impl Extraction<'_> {
                         continue;
                     }
                     let inner = range.start + 1..range.end - 1;
-                    match self.text.get(inner).map(str::trim) {
+                    match self.text(inner).as_deref().map(str::trim) {
                         // `<https://..>` opens like any other link; the
                         // angle brackets are its only syntax.
                         Some(url) if node.kind() == "uri_autolink" && !url.is_empty() => {
@@ -8417,8 +8987,7 @@ impl Extraction<'_> {
                     // `![[...]]` is an Obsidian embed, not a markdown image;
                     // `embed_image_block` (via `scan_wikilinks`) renders it.
                     if self
-                        .text
-                        .get(node.byte_range())
+                        .text(node.byte_range())
                         .is_some_and(|text| text.starts_with("![["))
                     {
                         continue;
@@ -8438,7 +9007,7 @@ impl Extraction<'_> {
                         self.hide(description.end_byte()..node.end_byte(), node.byte_range());
                     }
                 }
-                _ => push_children(node, &mut stack),
+                _ => push_children(node, &everything, &mut stack),
             }
         }
     }
@@ -8450,9 +9019,10 @@ impl Extraction<'_> {
     fn scan_wikilinks(&mut self) {
         let regions = std::mem::take(&mut self.prose_regions);
         for region in &regions {
-            let Some(region_text) = self.text.get(region.clone()) else {
+            let Some(region_text) = self.text(region.clone()) else {
                 continue;
             };
+            let region_text = region_text.as_str();
             let mut search_from = 0;
             while let Some(open_offset) = region_text[search_from..].find("[[") {
                 let open = search_from + open_offset;
@@ -8469,11 +9039,7 @@ impl Extraction<'_> {
                 let is_embed = region_text[..open].ends_with('!');
                 let start = region.start + open;
                 let end = region.start + close + 2;
-                if self
-                    .code_spans
-                    .iter()
-                    .any(|span| span.start < end && start < span.end)
-                {
+                if self.overlaps_code_span(start..end) {
                     continue;
                 }
                 if is_embed {
@@ -8523,7 +9089,7 @@ impl Extraction<'_> {
             .snapshot
             .point_to_offset(Point::new(row, self.snapshot.line_len(MultiBufferRow(row))));
         let line_text: String = self.snapshot.text_for_range(line_start..line_end).collect();
-        let embed_text = self.text.get(embed_start..embed_end).unwrap_or_default();
+        let embed_text = self.text(embed_start..embed_end).unwrap_or_default();
         if line_text.trim() != embed_text.trim() {
             return;
         }
@@ -8588,9 +9154,10 @@ impl Extraction<'_> {
     fn scan_citations(&mut self) {
         let regions = std::mem::take(&mut self.prose_regions);
         for region in &regions {
-            let Some(region_text) = self.text.get(region.clone()) else {
+            let Some(region_text) = self.text(region.clone()) else {
                 continue;
             };
+            let region_text = region_text.as_str();
             let mut search_from = 0;
             // Every `[...]` span seen, kept or not, so the bare pass below
             // never claims a key inside a bracket construct (a rejected
@@ -8629,11 +9196,7 @@ impl Extraction<'_> {
                 }
                 let start = region.start + open;
                 let end = region.start + close + 1;
-                if self
-                    .code_spans
-                    .iter()
-                    .any(|span| span.start < end && start < span.end)
-                {
+                if self.overlaps_code_span(start..end) {
                     continue;
                 }
 
@@ -8661,11 +9224,7 @@ impl Extraction<'_> {
                 }
                 let start = region.start + key.start;
                 let end = region.start + key.end;
-                if self
-                    .code_spans
-                    .iter()
-                    .any(|span| span.start < end && start < span.end)
-                {
+                if self.overlaps_code_span(start..end) {
                     continue;
                 }
                 self.bare_citations.push(self.anchor_range(start..end));
@@ -8686,9 +9245,10 @@ impl Extraction<'_> {
     fn scan_footnotes(&mut self) {
         let regions = std::mem::take(&mut self.prose_regions);
         for region in &regions {
-            let Some(region_text) = self.text.get(region.clone()) else {
+            let Some(region_text) = self.text(region.clone()) else {
                 continue;
             };
+            let region_text = region_text.as_str();
             let mut search_from = 0;
             while let Some(open_offset) = region_text[search_from..].find("[^") {
                 let open = search_from + open_offset;
@@ -8703,20 +9263,17 @@ impl Extraction<'_> {
                 }
                 let start = region.start + open;
                 let end = region.start + close + 1;
-                if self
-                    .code_spans
-                    .iter()
-                    .any(|span| span.start < end && start < span.end)
-                {
+                if self.overlaps_code_span(start..end) {
                     continue;
                 }
                 search_from = close + 1;
 
-                let line_start = self.text[..start].rfind('\n').map_or(0, |index| index + 1);
-                let is_definition = self.text[line_start..start]
-                    .chars()
-                    .all(char::is_whitespace)
-                    && self.text[end..].starts_with(':');
+                let row = self.buffer.offset_to_point(start).row;
+                let line_start = text::ToOffset::to_offset(&Point::new(row, 0), self.buffer);
+                let is_definition = self
+                    .text(line_start..start)
+                    .is_some_and(|before| before.chars().all(char::is_whitespace))
+                    && self.buffer.chars_at(end).next() == Some(':');
                 if is_definition {
                     let range = self.anchor_range(start..end + 1);
                     self.definition_ranges.push(range);
@@ -8742,9 +9299,10 @@ impl Extraction<'_> {
     fn scan_highlights(&mut self) {
         let regions = std::mem::take(&mut self.prose_regions);
         for region in &regions {
-            let Some(region_text) = self.text.get(region.clone()) else {
+            let Some(region_text) = self.text(region.clone()) else {
                 continue;
             };
+            let region_text = region_text.as_str();
             let mut search_from = 0;
             while let Some(open_offset) = region_text[search_from..].find("==") {
                 let open = search_from + open_offset;
@@ -8765,11 +9323,7 @@ impl Extraction<'_> {
                 }
                 let start = region.start + open;
                 let end = region.start + close + 2;
-                if self
-                    .code_spans
-                    .iter()
-                    .any(|span| span.start < end && start < span.end)
-                {
+                if self.overlaps_code_span(start..end) {
                     continue;
                 }
                 search_from = close + 2;
@@ -8794,9 +9348,10 @@ impl Extraction<'_> {
     fn scan_tags(&mut self) {
         let regions = std::mem::take(&mut self.prose_regions);
         for region in &regions {
-            let Some(region_text) = self.text.get(region.clone()) else {
+            let Some(region_text) = self.text(region.clone()) else {
                 continue;
             };
+            let region_text = region_text.as_str();
             for (hash, _) in region_text.match_indices('#') {
                 // A tag has to open a word. This is what keeps a URL fragment
                 // (`example.com/#top`) and a wikilink's heading target
@@ -8823,11 +9378,7 @@ impl Extraction<'_> {
                 }
                 let start = region.start + hash;
                 let end = start + 1 + body.len();
-                if self
-                    .code_spans
-                    .iter()
-                    .any(|span| span.start < end && start < span.end)
-                {
+                if self.overlaps_code_span(start..end) {
                     continue;
                 }
                 let range = self.anchor_range(start..end);
@@ -8848,23 +9399,23 @@ impl Extraction<'_> {
             .snapshot
             .point_to_offset(Point::new(row, self.snapshot.line_len(MultiBufferRow(row))));
         let line_text: String = self.snapshot.text_for_range(line_start..line_end).collect();
-        self.text
-            .get(node.byte_range())
+        self.text(node.byte_range())
             .is_some_and(|node_text| line_text.trim() == node_text.trim())
     }
 
     /// Obsidian's image size syntax: `![alt|640](p)` or `![alt|640x480](p)`.
     fn image_display_width(&self, image_node: tree_sitter::Node) -> Option<f32> {
-        let (_, size) = self.image_alt(image_node)?.rsplit_once('|')?;
+        let alt = self.image_alt(image_node)?;
+        let (_, size) = alt.rsplit_once('|')?;
         let width: String = size.chars().take_while(|c| c.is_ascii_digit()).collect();
         width.parse::<f32>().ok().filter(|width| *width > 0.)
     }
 
-    fn image_alt(&self, image_node: tree_sitter::Node) -> Option<&str> {
+    fn image_alt(&self, image_node: tree_sitter::Node) -> Option<String> {
         let description = (0..image_node.child_count())
             .filter_map(|index| image_node.child(index))
             .find(|child| child.kind() == "image_description")?;
-        self.text.get(description.byte_range())
+        self.text(description.byte_range())
     }
 
     /// A link's destination as written, or `None` for a link without one
@@ -8873,8 +9424,8 @@ impl Extraction<'_> {
         let destination = (0..link_node.child_count())
             .filter_map(|index| link_node.child(index))
             .find(|child| child.kind() == "link_destination")?;
-        self.text
-            .get(destination.byte_range())
+        self.text(destination.byte_range())
+            .as_deref()
             .map(str::trim)
             .filter(|destination| !destination.is_empty())
             .map(|destination| destination.to_string())
@@ -8884,17 +9435,17 @@ impl Extraction<'_> {
         let destination = (0..image_node.child_count())
             .filter_map(|index| image_node.child(index))
             .find(|child| child.kind() == "link_destination")?;
-        self.text
-            .get(destination.byte_range())
-            .map(|text| text.to_string())
+        self.text(destination.byte_range())
     }
 
     fn image_kind(&self, image_node: tree_sitter::Node) -> BlockRenderKind {
         let alt = self
             .image_alt(image_node)
-            .map(|alt| alt.rsplit_once('|').map_or(alt, |(base, _)| base))
-            .unwrap_or_default()
-            .to_string();
+            .map(|alt| match alt.rsplit_once('|') {
+                Some((base, _)) => base.to_string(),
+                None => alt,
+            })
+            .unwrap_or_default();
         BlockRenderKind::Image {
             display_width: self.image_display_width(image_node),
             destination: self.image_destination(image_node),
@@ -8994,7 +9545,7 @@ fn parse_callout_header(line: &str) -> Option<(CalloutKind, String, Option<bool>
 /// A callout's body: the block quote's `>` prefixes stripped, and its header
 /// line dropped, leaving markdown a widget can render. Lines with no `>` pass
 /// through unchanged, which is what carries the reference definitions
-/// `apply_decorations` appends past the quote's own text.
+/// `with_definitions` appends past the quote's own text.
 fn callout_body(source: &str) -> String {
     source
         .lines()
@@ -9034,12 +9585,65 @@ fn toggle_callout(
         .log_err();
 }
 
-fn push_children<'a>(node: tree_sitter::Node<'a>, stack: &mut Vec<tree_sitter::Node<'a>>) {
-    for index in (0..node.child_count()).rev() {
-        if let Some(child) = node.child(index) {
-            stack.push(child);
+/// Pushes the children of `node` that touch any of `ranges`, first child on top.
+/// Child lists can hold the whole document, so this seeks to each range instead
+/// of walking there. `ranges` must be in order and apart from each other.
+fn push_children<'a>(
+    node: tree_sitter::Node<'a>,
+    ranges: &[Range<usize>],
+    stack: &mut Vec<tree_sitter::Node<'a>>,
+) {
+    let node_range = node.byte_range();
+    let first = stack.len();
+    let mut cursor = node.walk();
+    let mut last_pushed = None;
+    for range in ranges
+        .iter()
+        .skip_while(|range| range.end < node_range.start)
+        .take_while(|range| range.start <= node_range.end)
+    {
+        cursor.reset(node);
+        if !seek_to_child(&mut cursor, range.start) {
+            continue;
+        }
+        loop {
+            let child = cursor.node();
+            #[cfg(test)]
+            tests::VISITED_CHILDREN.with(|count| count.set(count.get() + 1));
+            if child.start_byte() > range.end {
+                break;
+            }
+            // A child can reach from one range into the next.
+            let index = cursor.descendant_index();
+            if child.end_byte() >= range.start && last_pushed.is_none_or(|last| last < index) {
+                last_pushed = Some(index);
+                stack.push(child);
+            }
+            if !cursor.goto_next_sibling() {
+                break;
+            }
         }
     }
+    stack[first..].reverse();
+}
+
+/// Moves from a node to a child at or before the first one that ends after
+/// `offset`. Returns false if the node has no children.
+fn seek_to_child(cursor: &mut tree_sitter::TreeCursor, offset: usize) -> bool {
+    // The seek gives up when it enters a hidden group of nodes whose visible
+    // ones all end before the target, even if more children follow the group.
+    // Aim earlier until it lands.
+    let mut step_back = 0;
+    while cursor
+        .goto_first_child_for_byte(offset.saturating_sub(step_back))
+        .is_none()
+    {
+        if step_back >= offset {
+            return false;
+        }
+        step_back = step_back * 2 + 1;
+    }
+    true
 }
 
 /// A heading line's plain title: `## References ##` → `References`.
@@ -9059,13 +9663,18 @@ fn is_references_heading(title: &str) -> bool {
 }
 
 /// Renders the note's citations in its CSL style (the frontmatter `csl:`
-/// key, else APA): every group whose keys all resolve becomes a concealed
-/// span drawn as the in-text form, and the reference-list heading, when the
-/// note has one, becomes a block that also lists the cited works. One pass
-/// renders both so numbered styles agree between marks and list.
-fn attach_citation_rendering(markers: &mut MarkerSet, editor: &Editor, cx: &mut App) {
-    if markers.citation_groups.is_empty() && markers.bare_citations.is_empty() {
-        return;
+/// key, else APA): the in-text form of every group whose keys all resolve,
+/// and the list of cited works for the reference-list heading, when the note
+/// has one. One pass renders both so numbered styles agree between marks and
+/// list. `groups` are all of the document's, in order.
+fn render_citations(
+    groups: Vec<(Range<Anchor>, bool)>,
+    references_heading: Option<Range<Anchor>>,
+    editor: &Editor,
+    cx: &mut App,
+) -> CitationRendering {
+    if groups.is_empty() {
+        return CitationRendering::default();
     }
     let snapshot = editor.buffer().read(cx).snapshot(cx);
     let head_end = MultiBufferOffset(snapshot.len().0.min(FRONTMATTER_SCAN_BYTES));
@@ -9083,29 +9692,15 @@ fn attach_citation_rendering(markers: &mut MarkerSet, editor: &Editor, cx: &mut 
         .project()
         .map(|project| project.read(cx).fs().clone())
     else {
-        return;
+        return CitationRendering::default();
     };
     let Some(resolved) = citations::resolve_style(source.as_ref(), &search_dirs, fs, cx) else {
-        return;
+        return CitationRendering::default();
     };
     let style = resolved.style;
     let style_problem = resolved.problem;
     let bibliography = Bibliography::global(cx);
     let bibliography = bibliography.read(cx);
-
-    // Every group in document order, bracketed and bare alike.
-    let mut groups: Vec<(Range<Anchor>, bool)> = markers
-        .citation_groups
-        .iter()
-        .map(|range| (range.clone(), true))
-        .chain(
-            markers
-                .bare_citations
-                .iter()
-                .map(|range| (range.clone(), false)),
-        )
-        .collect();
-    groups.sort_by_key(|(range, _)| range.start.to_offset(&snapshot));
 
     // A group renders when its keys all resolve and its syntax has a slot in
     // the renderer; otherwise its chips stay as they are.
@@ -9138,57 +9733,138 @@ fn attach_citation_rendering(markers: &mut MarkerSet, editor: &Editor, cx: &mut 
         })
         .collect();
     if cite_groups.is_empty() {
-        return;
+        return CitationRendering::default();
     }
     let rendered = citations::render_document(&cite_groups, &style);
 
-    let mut rendered_citations = rendered.citations.into_iter();
-    for (range, items) in &parsed {
-        if items.is_none() {
-            continue;
-        }
-        let Some(text) = rendered_citations.next() else {
-            break;
-        };
-        let start = range.start.to_offset(&snapshot);
-        let end = range.end.to_offset(&snapshot);
-        // The group's own bracket concealments would nest inside this one.
-        markers.inline.retain(|marker| {
-            let marker_start = marker.range.start.to_offset(&snapshot);
-            let marker_end = marker.range.end.to_offset(&snapshot);
-            !(start <= marker_start && marker_end <= end)
-        });
-        markers.inline.push(InlineMarker {
-            range: range.clone(),
-            kind: InlineKind::Citation {
-                rendered: SharedString::from(text),
-            },
-        });
-    }
-
-    let Some(heading) = markers.references_heading.clone() else {
-        return;
-    };
-    if rendered.bibliography.is_empty() {
-        return;
-    }
-    let items = rendered
-        .bibliography
+    let groups = parsed
         .into_iter()
-        .map(|(key, text)| (SharedString::from(key), SharedString::from(text)))
+        .filter(|(_, items)| items.is_some())
+        .zip(rendered.citations)
+        .map(|((range, _), text)| RenderedCitation {
+            source: snapshot.text_for_range(range.clone()).collect(),
+            range,
+            rendered: SharedString::from(text),
+        })
+        .collect();
+    let references = references_heading
+        .filter(|_| !rendered.bibliography.is_empty())
+        .map(|heading| {
+            let items = rendered
+                .bibliography
+                .into_iter()
+                .map(|(key, text)| (SharedString::from(key), SharedString::from(text)))
+                .collect::<Vec<_>>();
+            let note = style_problem.map(|problem| ReferencesNote {
+                text: SharedString::from(problem.message),
+                link_label: SharedString::from(problem.link_label),
+                url: SharedString::from(problem.url),
+            });
+            (heading, BlockRenderKind::References { items, note })
+        });
+    CitationRendering { groups, references }
+}
+
+impl FactSources {
+    /// `markers` must cover the document.
+    fn new(markers: &MarkerSet, snapshot: &MultiBufferSnapshot) -> Self {
+        let bracketed = markers.citation_groups.iter().map(|range| (range, true));
+        let bare = markers.bare_citations.iter().map(|range| (range, false));
+        let mut citation_groups = bracketed
+            .chain(bare)
+            .map(|(range, bracketed)| (range.clone(), bracketed))
+            .collect::<Vec<_>>();
+        citation_groups.sort_by_cached_key(|(range, _)| range.start.to_offset(snapshot));
+        Self {
+            definitions: markers.definitions.clone(),
+            citation_groups,
+            references_heading: markers.references_heading.clone(),
+        }
+    }
+}
+
+fn document_facts(sources: FactSources, editor: &Editor, cx: &mut App) -> DocumentFacts {
+    DocumentFacts {
+        definitions: sources.definitions,
+        citations: render_citations(
+            sources.citation_groups,
+            sources.references_heading,
+            editor,
+            cx,
+        ),
+    }
+}
+
+/// Conceals the rendered citation groups behind their in-text form, and turns
+/// the reference-list heading into a block that also lists the cited works.
+fn attach_citation_rendering(
+    markers: &mut MarkerSet,
+    citations: &CitationRendering,
+    snapshot: &MultiBufferSnapshot,
+) {
+    let found = markers
+        .citation_groups
+        .iter()
+        .chain(&markers.bare_citations)
+        .map(|range| offset_pair(range, snapshot))
+        .collect::<HashSet<_>>();
+    // The rendering can be older than the text. A group edited since then
+    // shows its source until it is rendered again.
+    let current = markers
+        .rows
+        .iter()
+        .flat_map(|rows| {
+            let position = |anchor: &Anchor| {
+                citations
+                    .groups
+                    .partition_point(|group| group.range.start.cmp(anchor, snapshot).is_lt())
+            };
+            let start = position(&rows.start);
+            &citations.groups[start..position(&rows.end).max(start)]
+        })
+        .filter(|group| {
+            found.contains(&offset_pair(&group.range, snapshot))
+                && snapshot
+                    .text_for_range(group.range.clone())
+                    .collect::<String>()
+                    == group.source
+        })
         .collect::<Vec<_>>();
-    let note = style_problem.map(|problem| ReferencesNote {
-        text: SharedString::from(problem.message),
-        link_label: SharedString::from(problem.link_label),
-        url: SharedString::from(problem.url),
-    });
-    if let Some(marker) = markers
-        .blocks
-        .iter_mut()
-        .find(|block| block.range == heading)
+    // Each group's own bracket concealments would nest inside its rendering.
+    let concealed = current
+        .iter()
+        .map(|group| offset_pair(&group.range, snapshot))
+        .collect::<Vec<_>>();
+    if !concealed.is_empty() {
+        markers.inline.retain(|marker| {
+            let (marker_start, marker_end) = offset_pair(&marker.range, snapshot);
+            !concealed
+                .iter()
+                .any(|(start, end)| *start <= marker_start && marker_end <= *end)
+        });
+    }
+    markers
+        .inline
+        .extend(current.into_iter().map(|group| InlineMarker {
+            range: group.range.clone(),
+            kind: InlineKind::Citation {
+                rendered: group.rendered.clone(),
+            },
+        }));
+
+    if let Some((heading, kind)) = &citations.references
+        && let BlockRenderKind::References { items, note } = kind
+        // The heading may have been renamed since.
+        && markers.references_heading.as_ref().is_some_and(|current| {
+            offset_pair(current, snapshot) == offset_pair(heading, snapshot)
+        })
+        && let Some(marker) = markers
+            .blocks
+            .iter_mut()
+            .find(|block| offset_pair(&block.range, snapshot) == offset_pair(heading, snapshot))
     {
         marker.height_estimate = 2 + items.len() as u32 * 3 + u32::from(note.is_some());
-        marker.kind = BlockRenderKind::References { items, note };
+        marker.kind = kind.clone();
     }
 }
 

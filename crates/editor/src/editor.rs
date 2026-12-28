@@ -827,7 +827,32 @@ impl Editor {
             self.remove_blocks(reveal, None, cx);
         }
     }
+
+    /// Lets addons decorate the buffer rows that are about to be laid out.
+    /// Returns whether that changed the display map.
+    pub(crate) fn prepare_visible_rows(
+        &mut self,
+        rows: &[Range<u32>],
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let callbacks = self
+            .addons
+            .values()
+            .filter_map(|addon| addon.visible_rows_callback())
+            .collect::<Vec<_>>();
+        let mut changed = false;
+        for prepare in callbacks {
+            changed |= prepare(self, rows, window, cx);
+        }
+        changed
+    }
 }
+
+/// Decorates the buffer rows on screen and returns whether the display map
+/// changed. Folds and blocks between visible rows leave gaps between the ranges.
+pub type PrepareVisibleRows =
+    fn(&mut Editor, &[Range<u32>], &mut Window, &mut Context<Editor>) -> bool;
 // SUZURI: end
 
 /// Addons allow storing per-editor state in other crates (e.g. Vim)
@@ -840,6 +865,13 @@ pub trait Addon: 'static {
         _: &mut Context<Editor>,
     ) -> Vec<CustomBlockId> {
         Vec::new()
+    }
+
+    // SUZURI: The callback runs during layout, after any autoscroll. An event
+    // would arrive too late: scrolling to a search match or a line number
+    // happens during layout, just before the rows are drawn.
+    fn visible_rows_callback(&self) -> Option<PrepareVisibleRows> {
+        None
     }
 
     fn extend_key_context(&self, _: &mut KeyContext, _: &App) {}
@@ -10144,7 +10176,7 @@ impl Editor {
         let cleared = self.display_map.update(cx, |map, cx| {
             let cleared = map.clear_highlights(key);
             if cleared {
-                map.refresh_wrap_line_font_scales(cx);
+                map.sync_line_styles(cx);
             }
             cleared
         });
@@ -10162,7 +10194,7 @@ impl Editor {
         let cleared = self.display_map.update(cx, |map, cx| {
             let cleared = map.clear_highlights_with(f);
             if cleared {
-                map.refresh_wrap_line_font_scales(cx);
+                map.sync_line_styles(cx);
             }
             cleared
         });

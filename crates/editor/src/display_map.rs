@@ -1235,39 +1235,16 @@ impl DisplayMap {
         let snapshot = self.buffer.read(cx).snapshot(cx);
         ranges.sort_by(|a, b| a.start.cmp(&b.start, &snapshot));
         Arc::make_mut(&mut self.line_styles).insert(key, Arc::new((style, ranges)));
-        self.refresh_wrap_line_font_scales(cx);
+        self.sync_line_styles(cx);
     }
 
-    pub fn refresh_wrap_line_font_scales(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn sync_line_styles(&mut self, cx: &mut Context<Self>) {
         // Font-scale changes can rewrap immediately, so the block map must first
         // receive every pending wrap edit against its current snapshot.
         self.snapshot(cx);
-        let snapshot = self.buffer.read(cx).snapshot(cx);
-        let tab_snapshot = self.wrap_map.read(cx).tab_snapshot().clone();
-        let mut scales = HashMap::default();
-        let mut entries = self.line_styles.iter().collect::<Vec<_>>();
-        entries.sort_by_key(|(key, _)| **key);
-        for (_, entry) in entries {
-            let (style, ranges) = entry.as_ref();
-            for range in ranges {
-                let to_tab_row = |anchor: Anchor, bias| {
-                    let point = anchor.to_point(&snapshot);
-                    let inlay_point = tab_snapshot
-                        .fold_snapshot
-                        .inlay_snapshot
-                        .to_inlay_point(point);
-                    let fold_point = tab_snapshot.fold_snapshot.to_fold_point(inlay_point, bias);
-                    tab_snapshot.fold_point_to_tab_point(fold_point).row()
-                };
-                let start = to_tab_row(range.start, Bias::Left);
-                let end = to_tab_row(range.end, Bias::Right);
-                for row in start..=end {
-                    scales.entry(row).or_insert(style.font_scale);
-                }
-            }
-        }
+        let line_styles = self.line_styles.clone();
         self.wrap_map
-            .update(cx, |map, cx| map.set_line_font_scales(scales, cx));
+            .update(cx, |map, cx| map.set_line_styles(line_styles, cx));
     }
 
     #[instrument(skip_all)]
@@ -3620,7 +3597,7 @@ pub mod tests {
         map.update(cx, |map, cx| {
             map.set_wrap_width(Some(px(80.0)), cx);
             assert!(map.clear_highlights(HighlightKey::MarkdownLivePreview(0)));
-            map.refresh_wrap_line_font_scales(cx);
+            map.sync_line_styles(cx);
         });
         let snapshot = map.update(cx, |map, cx| map.snapshot(cx));
         assert_eq!(body.to_display_point(&snapshot).to_point(&snapshot), body);

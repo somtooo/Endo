@@ -494,6 +494,18 @@ impl Editor {
         cx.notify();
     }
 
+    // SUZURI: See `Addon::visible_rows_callback`.
+    /// Requests the same autoscroll again for this frame's layout retry, now
+    /// that the rows it reached have changed.
+    pub(crate) fn repeat_autoscroll(&mut self, autoscroll: Autoscroll, local: bool) {
+        let autoscroll = match (autoscroll, &self.scroll_manager.last_autoscroll) {
+            // `Next` would move on from the strategy it just picked.
+            (Autoscroll::Next, Some((_, _, _, strategy))) => Autoscroll::Strategy(*strategy, None),
+            (autoscroll, _) => autoscroll,
+        };
+        self.scroll_manager.autoscroll_request = Some((autoscroll, local));
+    }
+
     pub(crate) fn request_autoscroll_remotely(
         &mut self,
         autoscroll: Autoscroll,
