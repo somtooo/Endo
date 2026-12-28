@@ -706,13 +706,19 @@ impl SyntaxSnapshot {
                     if !slice.is_empty() {
                         layers.append(slice, text);
                         if changed_regions.prune(cursor.end(), text) {
+                            // The next changed region may be far away, so slice up to it
+                            // rather than visiting each layer before it.
                             done = false;
+                            continue;
                         }
                     }
                 }
 
                 while position.cmp(&cursor.end(), text).is_gt() {
                     let Some(layer) = cursor.item() else { break };
+                    #[cfg(test)]
+                    syntax_map_tests::LAYERS_VISITED_INDIVIDUALLY
+                        .with(|count| count.set(count.get() + 1));
 
                     if changed_regions.intersects(layer, text) {
                         if let SyntaxLayerContent::Parsed { language, .. } = &layer.content {
@@ -738,6 +744,7 @@ impl SyntaxSnapshot {
                     cursor.next();
                     if changed_regions.prune(cursor.end(), text) {
                         done = false;
+                        break;
                     }
                 }
             }
@@ -2156,7 +2163,7 @@ impl sum_tree::Summary for SyntaxLayerSummary {
     fn zero(buffer: &BufferSnapshot) -> Self {
         Self {
             max_depth: 0,
-            min_depth: 0,
+            min_depth: usize::MAX,
             range: Anchor::max_for_buffer(buffer.remote_id())
                 ..Anchor::min_for_buffer(buffer.remote_id()),
             last_layer_range: Anchor::min_for_buffer(buffer.remote_id())
@@ -2168,11 +2175,12 @@ impl sum_tree::Summary for SyntaxLayerSummary {
     }
 
     fn add_summary(&mut self, other: &Self, buffer: Self::Context<'_>) {
+        self.min_depth = self.min_depth.min(other.min_depth);
         if other.max_depth > self.max_depth {
             self.max_depth = other.max_depth;
             self.range = other.range.clone();
         } else {
-            if self.range.start.is_max() && self.range.end.is_max() {
+            if other.range.start.cmp(&self.range.start, buffer).is_lt() {
                 self.range.start = other.range.start;
             }
             if other.range.end.cmp(&self.range.end, buffer).is_gt() {

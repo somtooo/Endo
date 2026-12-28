@@ -263,6 +263,98 @@ fn test_syntax_map_layers_for_range(cx: &mut App) {
 }
 
 #[gpui::test]
+fn test_layer_summaries_track_min_depth(cx: &mut App) {
+    let registry = Arc::new(LanguageRegistry::test(cx.background_executor().clone()));
+    let markdown = markdown_lang();
+    registry.add(markdown.clone());
+    registry.add(Arc::new(markdown_inline_lang()));
+
+    let buffer = Buffer::new(
+        ReplicaId::LOCAL,
+        BufferId::new(1).unwrap(),
+        "Some *text*.\n\n".repeat(500),
+    );
+    let mut syntax_map = SyntaxMap::new(&buffer);
+    syntax_map.set_language_registry(registry);
+    syntax_map.reparse(markdown, &buffer);
+
+    let mut cursor = syntax_map.layers.cursor::<SyntaxLayerSummary>(&buffer);
+    let first_injection = SyntaxLayerPosition {
+        depth: 1,
+        range: Anchor::min_max_range_for_buffer(buffer.remote_id()),
+        language: None,
+    };
+    cursor.seek(&first_injection, Bias::Left);
+    let injections = cursor.suffix();
+    assert_eq!(injections.iter().count(), 500);
+
+    // `layers_for_range` can only skip a group of layers that all have the same depth.
+    let summary = injections.summary();
+    assert_eq!((summary.min_depth, summary.max_depth), (1, 1));
+    let summary = syntax_map.layers.summary();
+    assert_eq!((summary.min_depth, summary.max_depth), (0, 1));
+}
+
+std::thread_local! {
+    pub(super) static LAYERS_VISITED_INDIVIDUALLY: std::cell::Cell<usize> =
+        const { std::cell::Cell::new(0) };
+}
+
+#[gpui::test]
+fn test_reparse_does_not_visit_distant_layers(cx: &mut App) {
+    let registry = Arc::new(LanguageRegistry::test(cx.background_executor().clone()));
+    let markdown = markdown_lang();
+    registry.add(markdown.clone());
+    registry.add(Arc::new(markdown_inline_lang()));
+
+    let visited_after_edits = |paragraph_count: usize| {
+        let paragraph = "Some *text*.\n\n";
+        let paragraphs = paragraph.repeat(paragraph_count);
+        let code_block = "```\nplain\n\nplain\n\nplain\n```\n\n";
+        let mut buffer = Buffer::new(
+            ReplicaId::LOCAL,
+            BufferId::new(1).unwrap(),
+            format!("{paragraphs}{code_block}{paragraphs}"),
+        );
+        let mut syntax_map = SyntaxMap::new(&buffer);
+        syntax_map.set_language_registry(registry.clone());
+        syntax_map.reparse(markdown.clone(), &buffer);
+
+        // The code block names no language, so no layer covers an edit inside it.
+        let in_code_block = paragraphs.len() + "```\nplain\n\npl".len();
+        let in_two_paragraphs = vec![10 * paragraph.len(), paragraph_count / 2 * paragraph.len()];
+        [vec![in_code_block], in_two_paragraphs].map(|offsets| {
+            buffer.edit(offsets.iter().map(|&offset| (offset..offset, "a")));
+            syntax_map.interpolate(&buffer);
+            LAYERS_VISITED_INDIVIDUALLY.set(0);
+            syntax_map.reparse(markdown.clone(), &buffer);
+            let visited = LAYERS_VISITED_INDIVIDUALLY.get();
+
+            let mut fresh_syntax_map = SyntaxMap::new(&buffer);
+            fresh_syntax_map.set_language_registry(registry.clone());
+            fresh_syntax_map.reparse(markdown.clone(), &buffer);
+            let layers = |syntax_map: &SyntaxMap| {
+                syntax_map
+                    .layers(&buffer)
+                    .into_iter()
+                    .map(|layer| (layer.node().byte_range(), layer.node().to_sexp()))
+                    .collect::<Vec<_>>()
+            };
+            assert_eq!(layers(&syntax_map), layers(&fresh_syntax_map));
+            visited
+        })
+    };
+
+    // Slices stop at the boundaries of the layer tree's nodes, so the counts vary a
+    // little, but they must not grow with the document.
+    let small = visited_after_edits(100);
+    let large = visited_after_edits(2_000);
+    for (small, large) in small.into_iter().zip(large) {
+        assert!(large <= small + 30, "visited {small}, then {large} layers");
+    }
+}
+
+#[gpui::test]
 fn test_syntax_map_languages_match_layers_for_range(cx: &mut App) {
     let registry = Arc::new(LanguageRegistry::test(cx.background_executor().clone()));
     let markdown = markdown_lang();
@@ -1772,6 +1864,10 @@ fn test_random_edits(
         check_interpolation(&prev_syntax_map, &syntax_map, &prev_buffer, &buffer);
 
         syntax_map.reparse(language.clone(), &buffer);
+        for _ in 0..5 {
+            let range = buffer.random_byte_range(0, &mut rng);
+            check_layers_for_range(&syntax_map, range, &buffer);
+        }
 
         reference_syntax_map.clear(&buffer);
         reference_syntax_map.reparse(language.clone(), &buffer);
@@ -1804,6 +1900,30 @@ fn test_random_edits(
         );
         assert_eq!(edited_layer.node().range(), reference_layer.node().range());
     }
+}
+
+fn check_layers_for_range(
+    syntax_map: &SyntaxSnapshot,
+    range: Range<usize>,
+    buffer: &BufferSnapshot,
+) {
+    let start = buffer.anchor_before(range.start);
+    let end = buffer.anchor_after(range.end);
+    let expected = syntax_map
+        .layers
+        .iter()
+        .filter(|layer| {
+            matches!(layer.content, SyntaxLayerContent::Parsed { .. })
+                && layer.range.end.cmp(&start, buffer).is_ge()
+                && layer.range.start.cmp(&end, buffer).is_le()
+        })
+        .map(|layer| (layer.depth, layer.range.start.to_offset(buffer)))
+        .collect::<Vec<_>>();
+    let found = syntax_map
+        .layers_for_range(range.clone(), buffer, true)
+        .map(|layer| (layer.depth, layer.offset.0))
+        .collect::<Vec<_>>();
+    assert_eq!(found, expected, "layers for {range:?}");
 }
 
 fn check_interpolation(
