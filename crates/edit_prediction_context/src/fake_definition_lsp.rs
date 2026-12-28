@@ -34,6 +34,7 @@ pub fn register_fake_definition_server(
                 env: None,
             },
             opt_in_languages: Default::default(),
+            max_document_length: None,
             capabilities: lsp::ServerCapabilities {
                 definition_provider: Some(lsp::OneOf::Left(true)),
                 type_definition_provider: Some(lsp::TypeDefinitionProviderCapability::Simple(true)),

@@ -4523,6 +4523,86 @@ async fn test_max_buffer_line_length_can_be_overridden(cx: &mut gpui::TestAppCon
 }
 
 #[gpui::test]
+async fn test_max_document_length_applies_to_one_server(cx: &mut gpui::TestAppContext) {
+    init_test(cx);
+
+    let fs = FakeFs::new(cx.executor());
+    fs.insert_tree(
+        path!("/dir"),
+        json!({ "long.rs": "// a long file", "long_too.rs": "// another long file", "short.rs": "" }),
+    )
+    .await;
+
+    let project = Project::test(fs, [path!("/dir").as_ref()], cx).await;
+    let language_registry = project.read_with(cx, |project, _| project.languages().clone());
+    let mut limited_servers = language_registry.register_fake_lsp(
+        "Rust",
+        FakeLspAdapter {
+            name: "a-limited-lsp",
+            max_document_length: Some(10),
+            ..Default::default()
+        },
+    );
+    let mut other_servers = language_registry.register_fake_lsp(
+        "Rust",
+        FakeLspAdapter {
+            name: "b-other-lsp",
+            ..Default::default()
+        },
+    );
+    language_registry.add(rust_lang());
+
+    let (long_buffer, _long_handle) = project
+        .update(cx, |project, cx| {
+            project.open_local_buffer_with_lsp(path!("/dir/long.rs"), cx)
+        })
+        .await
+        .unwrap();
+    let mut limited_server = limited_servers.next().await.unwrap();
+    let mut other_server = other_servers.next().await.unwrap();
+    cx.executor().run_until_parked();
+
+    // The servers are running now, so these files take the other path to them.
+    let (_long_too_buffer, _long_too_handle) = project
+        .update(cx, |project, cx| {
+            project.open_local_buffer_with_lsp(path!("/dir/long_too.rs"), cx)
+        })
+        .await
+        .unwrap();
+    let (_short_buffer, _short_handle) = project
+        .update(cx, |project, cx| {
+            project.open_local_buffer_with_lsp(path!("/dir/short.rs"), cx)
+        })
+        .await
+        .unwrap();
+    long_buffer.update(cx, |buffer, cx| buffer.edit([(0..0, "x")], None, cx));
+    cx.executor().run_until_parked();
+
+    let opened = limited_server
+        .receive_notification::<lsp::notification::DidOpenTextDocument>()
+        .await;
+    assert_eq!(
+        opened.text_document.uri.as_str(),
+        uri!("file:///dir/short.rs")
+    );
+    let opened = other_server
+        .receive_notification::<lsp::notification::DidOpenTextDocument>()
+        .await;
+    assert_eq!(
+        opened.text_document.uri.as_str(),
+        uri!("file:///dir/long.rs")
+    );
+    let changed = other_server
+        .receive_notification::<lsp::notification::DidChangeTextDocument>()
+        .now_or_never()
+        .expect("the other server should get the edit");
+    assert_eq!(
+        changed.text_document.uri.as_str(),
+        uri!("file:///dir/long.rs")
+    );
+}
+
+#[gpui::test]
 async fn test_toggling_enable_language_server(cx: &mut gpui::TestAppContext) {
     init_test(cx);
 
