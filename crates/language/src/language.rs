@@ -527,6 +527,12 @@ pub trait LspAdapter: 'static + Send + Sync + DynLspInstaller {
 
     fn process_diagnostics(&self, _: &mut lsp::PublishDiagnosticsParams, _: LanguageServerId) {}
 
+    /// SUZURI: The longest document, in bytes, to open in this server. Longer ones
+    /// stay closed in it, while other servers still get them.
+    fn max_document_length(&self) -> Option<usize> {
+        None
+    }
+
     /// When processing new `lsp::PublishDiagnosticsParams` diagnostics, whether to retain previous one(s) or not.
     fn retain_old_diagnostic(&self, _previous_diagnostic: &Diagnostic) -> bool {
         false
@@ -952,6 +958,7 @@ pub struct FakeLspAdapter {
     pub disk_based_diagnostics_sources: Vec<String>,
     pub language_server_binary: LanguageServerBinary,
     pub opt_in_languages: HashSet<LanguageName>,
+    pub max_document_length: Option<usize>,
 
     pub capabilities: lsp::ServerCapabilities,
     pub initializer: Option<Box<dyn 'static + Send + Sync + Fn(&mut lsp::FakeLanguageServer)>>,
@@ -1631,6 +1638,7 @@ impl Default for FakeLspAdapter {
                 env: Default::default(),
             },
             opt_in_languages: HashSet::default(),
+            max_document_length: None,
             label_for_completion: None,
             label_for_symbol: None,
         }
@@ -1686,6 +1694,10 @@ impl LspInstaller for FakeLspAdapter {
 impl LspAdapter for FakeLspAdapter {
     fn name(&self) -> LanguageServerName {
         LanguageServerName(self.name.into())
+    }
+
+    fn max_document_length(&self) -> Option<usize> {
+        self.max_document_length
     }
 
     fn disk_based_diagnostic_sources(&self) -> Vec<String> {

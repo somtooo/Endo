@@ -228,6 +228,13 @@ impl LspAdapter for MarkdownOxideLspAdapter {
     fn name(&self) -> LanguageServerName {
         Self::SERVER_NAME
     }
+
+    /// The server reads the whole document again after every key. In a file of
+    /// several megabytes, such as an exported agent thread, it falls behind and
+    /// delays typing.
+    fn max_document_length(&self) -> Option<usize> {
+        Some(1_000_000)
+    }
 }
 
 /// The GitHub API returns digests as `sha256:<hex>`. `latest_github_release`

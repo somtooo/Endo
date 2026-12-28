@@ -423,6 +423,14 @@ enum LanguageServerStartMode {
     Explicit,
 }
 
+// SUZURI: See `LspAdapter::max_document_length`.
+fn exceeds_max_document_length(adapter: &CachedLspAdapter, buffer: &TextBufferSnapshot) -> bool {
+    adapter
+        .adapter
+        .max_document_length()
+        .is_some_and(|maximum| buffer.len() > maximum)
+}
+
 impl LocalLspStore {
     fn can_start_language_server(&self, name: &LanguageServerName) -> bool {
         self.language_server_start_overrides
@@ -3303,6 +3311,9 @@ impl LocalLspStore {
             })
             .collect::<Vec<_>>();
         for (server, adapter) in servers_and_adapters {
+            if exceeds_max_document_length(&adapter, &initial_snapshot) {
+                continue;
+            }
             buffer_handle.update(cx, |buffer, cx| {
                 buffer.set_completion_triggers(
                     server.server_id(),
@@ -9765,11 +9776,16 @@ impl LspStore {
         let line_ending = next_snapshot.line_ending();
 
         for (language_server, document_sync_kind) in language_servers {
-            let buffer_snapshots = self
+            // SUZURI: A server doesn't have the buffer if it is over the server's
+            // `max_document_length`. The ones after it still need the edit.
+            let Some(buffer_snapshots) = self
                 .as_local_mut()?
                 .buffer_snapshots
                 .get_mut(&buffer.remote_id())
-                .and_then(|m| m.get_mut(&language_server.server_id()))?;
+                .and_then(|m| m.get_mut(&language_server.server_id()))
+            else {
+                continue;
+            };
             let previous_snapshot = buffer_snapshots.last()?;
 
             // If the line ending differs from what this server was last sent, the LF-normalized
@@ -13811,7 +13827,9 @@ impl LspStore {
                     Some(language) => language,
                     None => continue,
                 };
-                if LocalLspStore::language_server_line_length_limit_exceeded(buffer, cx).is_some() {
+                if LocalLspStore::language_server_line_length_limit_exceeded(buffer, cx).is_some()
+                    || exceeds_max_document_length(&adapter, buffer)
+                {
                     continue;
                 }
 
